@@ -42,8 +42,11 @@ ol{padding-left:22px;margin:8px 0}li{margin-bottom:6px}
 
 #hud{position:fixed;inset:0;display:none;color:#fff;touch-action:none;user-select:none;-webkit-user-select:none}
 #hud.on{display:block}
-#hint{position:absolute;top:max(18px,env(safe-area-inset-top));left:16px;right:104px;font-size:19px;line-height:1.25;font-weight:700;text-shadow:0 1px 2px #000,0 0 12px #000b}
-#ring{position:absolute;top:12px;right:10px;width:88px;height:88px;filter:drop-shadow(0 1px 3px #000)}
+/* A new instruction appears in the middle of the screen, then settles just above the buttons so it does not cover the object. */
+#hint{position:absolute;left:50%;top:50%;width:max-content;max-width:min(88vw,460px);transform:translate(-50%,-50%);padding:14px 20px;border-radius:12px;background:#17150dd9;font-size:24px;line-height:1.25;font-weight:700;text-align:center;text-wrap:balance;pointer-events:none;transition:top .35s ease,transform .35s ease,font-size .35s ease,padding .35s ease}
+#hint.low{top:calc(100% - var(--dock,150px) - 12px);transform:translate(-50%,-100%);font-size:17px;padding:9px 14px}
+#hint:empty{display:none}
+#ring{position:absolute;top:calc(44px + env(safe-area-inset-top));right:10px;width:88px;height:88px;filter:drop-shadow(0 1px 3px #000)}
 #dock{position:absolute;left:0;right:0;bottom:0;padding:14px 16px max(18px,env(safe-area-inset-bottom));background:#17150de0;display:grid;gap:10px}
 #dock input[type=range]{accent-color:var(--y)}
 #dock button{border-color:#fff;color:#fff}
@@ -77,7 +80,7 @@ ol{padding-left:22px;margin:8px 0}li{margin-bottom:6px}
           <li>Slow movement. Go once around at object height, then once more looking down.</li>
         </ol>
       </details>
-      <p style="font-size:14px;margin:14px 0 0">Version 3</p>
+      <p style="font-size:14px;margin:14px 0 0">Version 4</p>
     </section>
     <section id="result" hidden>
       <p style="margin:0;font-weight:600">Width × height × depth</p>
@@ -482,7 +485,13 @@ let session0='';
 const scan={busy:false,prevBusy:false,hits:0};
 const SECT=16;
 let ref,viewerSpace,hitSource,binding,stage,box,lastView,camW,camH;
-const hint=t=>{if($('hint').textContent!==t)$('hint').textContent=t};
+// Wait a moment before switching message, so brief wobbles do not make the text flicker.
+let hintNext='',hintAt=0,hintLow=0;
+const hint=t=>{
+  const el=$('hint'),now=performance.now();if(t!==hintNext){hintNext=t;hintAt=now}
+  if(el.textContent!==t&&(!el.textContent||now-hintAt>450)){el.textContent=t;el.classList.remove('low');hintLow=now+2800}
+  else if(now>hintLow&&!el.classList.contains('low')){$('hud').style.setProperty('--dock',$('dock').offsetHeight+'px');el.classList.add('low')}
+};
 async function openSession(){
   const base={requiredFeatures:['depth-sensing','local'],optionalFeatures:['hit-test','dom-overlay','camera-access'],domOverlay:{root:$('hud')}};
   const tries=[{usagePreference:['cpu-optimized'],dataFormatPreference:['unsigned-short','luminance-alpha','float32'],depthTypeRequest:[opts.dtype],matchDepthView:true},
@@ -490,7 +499,7 @@ async function openSession(){
   let err;for(const d of tries){try{return await navigator.xr.requestSession('immersive-ar',{...base,depthSensing:d})}catch(e){err=e}}throw err;
 }
 async function startScan(){
-  $('start').disabled=true;$('hud').classList.add('on');
+  $('start').disabled=true;$('hud').classList.add('on');$('hint').textContent='';hintNext='';
   try{
     const s=await openSession();await gl.makeXRCompatible();
     s.updateRenderState({baseLayer:new XRWebGLLayer(s,gl,{antialias:false})});
@@ -509,6 +518,7 @@ function setStage(s){stage=s;$('go').textContent={aim:'Box the middle',adjust:'S
   $('sizes').hidden=true;$('tune').hidden=s!=='adjust';$('tune').textContent='Adjust';$('ring').style.display=s==='scan'?'':'none'}
 const boxW=()=>box.W,boxH=()=>box.H;
 function showSizes(){$('bw').value=Math.round(box.W*100);$('bh').value=Math.round(box.H*100);$('by').value=Math.round((box.y-box.y0)*100);labels()}
+const dockSize=new ResizeObserver(()=>$('hud').style.setProperty('--dock',$('dock').offsetHeight+'px'));dockSize.observe($('dock'));
 $('tune').onclick=()=>{$('sizes').hidden=!$('sizes').hidden;$('tune').textContent=$('sizes').hidden?'Adjust':'Hide'};
 $('go').onclick=()=>{
   if(stage==='aim')tap={x:.5,y:.5};
