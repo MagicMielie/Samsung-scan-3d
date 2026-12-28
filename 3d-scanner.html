@@ -56,7 +56,7 @@ ol{padding-left:22px;margin:8px 0}li{margin-bottom:6px}
   <main id="panel">
     <section id="home">
       <h1>Walk around it. Get a 3D model.</h1>
-      <p>Stand something on a floor or table, circle it with your phone, and save a coloured model or a printable STL. Everything stays on the phone.</p>
+      <p>Stand something on a floor or table, tap it, circle it with your phone, and save a coloured model or a printable STL. Everything stays on the phone.</p>
       <div class="stack">
         <button class="main" id="start" disabled>Start scanning</button>
         <div>
@@ -77,7 +77,7 @@ ol{padding-left:22px;margin:8px 0}li{margin-bottom:6px}
           <li>Slow movement. Go once around at object height, then once more looking down.</li>
         </ol>
       </details>
-      <p style="font-size:14px;margin:14px 0 0">Version 2</p>
+      <p style="font-size:14px;margin:14px 0 0">Version 3</p>
     </section>
     <section id="result" hidden>
       <p style="margin:0;font-weight:600">Width × height × depth</p>
@@ -99,6 +99,16 @@ ol{padding-left:22px;margin:8px 0}li{margin-bottom:6px}
           <button id="flip">Flip photo colours</button>
         </div>
       </details>
+      <details id="boxed"><summary>Change the box</summary>
+        <div class="stack">
+          <p style="margin:0;font-size:15px">Cut something out, or bring back a part that was chopped off, without scanning again.</p>
+          <button id="refit">Fit to object</button>
+          <label>Width <span id="rwV"></span><input type="range" id="rw" min="8" max="180"></label>
+          <label>Height <span id="rhV"></span><input type="range" id="rh" min="5" max="200"></label>
+          <label>Left or right <span id="rxV"></span><input type="range" id="rx" min="-60" max="60"></label>
+          <label>Back or forward <span id="rzV"></span><input type="range" id="rz" min="-60" max="60"></label>
+        </div>
+      </details>
       <p id="report" style="font-size:14px;margin:16px 0 0"></p>
       <button id="again" style="width:100%;margin-top:14px">New scan</button>
     </section>
@@ -110,25 +120,88 @@ ol{padding-left:22px;margin:8px 0}li{margin-bottom:6px}
   <svg id="ring" viewBox="-50 -50 100 100" aria-hidden="true"></svg>
   <div id="dock">
     <div id="sizes">
-      <label>Box width <span id="bwV"></span><input type="range" id="bw" min="10" max="180" value="40"></label>
-      <label>Box height <span id="bhV"></span><input type="range" id="bh" min="10" max="200" value="40"></label>
+      <label>Width <span id="bwV"></span><input type="range" id="bw" min="8" max="180" value="40"></label>
+      <label>Height <span id="bhV"></span><input type="range" id="bh" min="5" max="200" value="40"></label>
       <label>Move up or down <span id="byV"></span><input type="range" id="by" min="-30" max="30" value="0"></label>
     </div>
-    <div class="row"><button id="cancel">Cancel</button><button class="main" id="go">Place box</button></div>
+    <div class="row"><button id="cancel">Cancel</button><button id="tune">Adjust</button><button class="main" id="go">Place box</button></div>
   </div>
 </div>
 
 <script>
 /* ---------- Worker: fuses depth images into a 3D grid, then turns the grid into a mesh ---------- */
 function workerMain(){
-  let G=null,keys=[],flip=null;
+  let G=null,keys=[],flip=null,frames=[],job=0,busy=false,cur=null;
   const api={
-    init(m){
-      G=m;const n=m.nx*m.ny*m.nz;
-      G.T=new Float32Array(n).fill(1);G.W=new Float32Array(n);keys=[];flip=null;
-    },
+    init(m){job++;busy=false;G=grid(m);keys=[];flip=null;frames=[]},
     frame(m){
-      const {nx,ny,nz,vox,ox,oy,oz,trunc,T,W}=G,w=m.w,h=m.h,V=m.vp,A=m.uv;
+      frames.push(m);if(frames.length>440)frames=frames.filter((_,i)=>i%2);
+      postMessage({t:'fused',hits:fuse(G,m)});
+    },
+    key(m){keys.push(m)},
+    preview(){
+      const {nx,ny,nz,T,W}=G,s=2,a=nx/s|0,b=ny/s|0,c=nz/s|0,F=new Float32Array(a*b*c);
+      for(let z=0,i=0;z<c;z++)for(let y=0;y<b;y++)for(let x=0;x<a;x++,i++){
+        const j=(z*s*ny+y*s)*nx+x*s;F[i]=W[j]>1&&G.oy+y*s*G.vox>.018?T[j]:NaN}
+      const q=nets(F,a,b,c,G.vox*s),n=normals(q.pos,q.idx);
+      postMessage({t:'preview',pos:q.pos,nor:n,idx:q.idx},[q.pos.buffer,n.buffer,q.idx.buffer]);
+    },
+    finish(o){
+      cur=o;const b=o.manual?null:autoFit(),a=G.box;
+      if(b&&(Math.abs(b.w-a.w)>.04*a.w||Math.abs(b.h-a.h)>.06*a.h||Math.hypot(b.x-a.x,b.z-a.z)>.02))rebuild(b);else api.mesh(o);
+    },
+    rebox(o){cur=o;rebuild(o.box)},
+    mesh(o){
+      cur=o;if(busy)return; // the rebuild in progress will deliver it
+      const fl=findFloor();G.floor=fl.y;if(o.auto)o.trim=fl.trim;
+      const F=field(o);let {pos,idx}=nets(F,G.nx,G.ny,G.nz,G.vox);
+      if(idx.length)[pos,idx]=mainPiece(pos,idx);
+      // Everything below the cut is floor noise, so drop the flat base back down to floor level to keep the true height.
+      const base=[];if(o.mode==='solid')for(let i=1;i<pos.length;i+=3)if(pos[i]<G.floor+o.trim+G.vox*.8)base.push(i);
+      smooth(pos,idx,o.smooth);for(const i of base)pos[i]=G.floor;
+      const nor=normals(pos,idx);if(o.flip)flip=!flip;
+      const col=colour(pos,nor,idx);
+      for(let i=1;i<pos.length;i+=3)pos[i]-=G.floor;
+      postMessage({t:'mesh',pos,nor,idx,col,id:o.id,trim:o.trim,box:{...G.box,y:G.floor}},[pos.buffer,nor.buffer,idx.buffer,col.buffer]);
+    }
+  };
+  onmessage=e=>{try{api[e.data.t](e.data)}catch(x){postMessage({t:'error',msg:String(x&&x.message||x)})}};
+
+  // A box in scan coordinates becomes a grid of small cubes, with a little room below the floor.
+  function grid(b){
+    const vox=Math.max(b.w,b.h)/b.n,pad=Math.max(4,Math.ceil(.05/vox)),nx=Math.ceil(b.w/vox)+3,ny=Math.ceil(b.h/vox)+pad+2,n=nx*nx*ny;
+    return{box:b,nx,ny,nz:nx,vox,ox:b.x-(nx-1)/2*vox,oy:b.y-pad*vox,oz:b.z-(nx-1)/2*vox,trunc:Math.max(4*vox,.015),T:new Float32Array(n).fill(1),W:new Float32Array(n),floor:b.y};
+  }
+  // Replay the stored depth into a new box, then swap it in.
+  async function rebuild(b){
+    const me=++job,g=grid(b);busy=true;
+    for(let i=0;i<frames.length;i++){fuse(g,frames[i]);
+      if(i%8===7){postMessage({t:'progress',p:(i+1)/frames.length});await new Promise(r=>setTimeout(r));if(me!==job)return}}
+    G=g;busy=false;api.mesh(cur);
+  }
+  // Find the object in all the stored depth: everything joined to the middle of the box, above the floor.
+  function autoFit(){
+    const b=G.box,fl=findFloor(),C=.02,R=Math.min(1.3,Math.max(.3,b.w*1.25)),n=Math.ceil(2*R/C),m=Math.ceil(Math.min(2.3,b.h*1.7+.1)/C),cnt=new Uint16Array(n*n*m),step=Math.max(1,frames.length/60);
+    for(let q=0;q<frames.length;q+=step){const f=frames[q|0],V=f.vp,A=f.uv,w=f.w,h=f.h,src=f.f32?new Float32Array(f.buf):new Uint16Array(f.buf),U=[],K=[],L=[];
+      for(let k=0;k<4;k++){const cx=V[k*4],cy=V[k*4+1],cw=V[k*4+3],a=.5*cx+.5*cw,c=.5*cw-.5*cy;U[k]=(A[0]*a+A[4]*c+A[12]*cw)*w;K[k]=(A[1]*a+A[5]*c+A[13]*cw)*h;L[k]=cw}
+      const c0=K[1]*L[2]-K[2]*L[1],c1=K[2]*L[0]-K[0]*L[2],c2=K[0]*L[1]-K[1]*L[0],D=U[0]*c0+U[1]*c1+U[2]*c2;
+      const I=[c0,U[2]*L[1]-U[1]*L[2],U[1]*K[2]-U[2]*K[1],c1,U[0]*L[2]-U[2]*L[0],U[2]*K[0]-U[0]*K[2],c2,U[1]*L[0]-U[0]*L[1],U[0]*K[1]-U[1]*K[0]].map(v=>v/D);
+      for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++){const i=y*w+x,d=src[i]*f.scale;if(!(d>0))continue;const lim=(.03*d+.005)/f.scale;
+        if(Math.abs(src[i+1]-src[i])>lim||Math.abs(src[i-1]-src[i])>lim||Math.abs(src[i+w]-src[i])>lim||Math.abs(src[i-w]-src[i])>lim)continue;
+        const p=(x+.5)*d-U[3],e=(y+.5)*d-K[3],z=d-L[3],X=I[0]*p+I[1]*e+I[2]*z-b.x,Y=I[3]*p+I[4]*e+I[5]*z-fl.y,Z=I[6]*p+I[7]*e+I[8]*z-b.z;
+        const gx=(X+R)/C|0,gy=Y/C|0,gz=(Z+R)/C|0;if(X>-R&&Z>-R&&Y>Math.max(.02,fl.trim+.006)&&gx<n&&gz<n&&gy<m){const j=(gz*m+gy)*n+gx;if(cnt[j]<65535)cnt[j]++}}
+    }
+    const MIN=3,st=new Uint8Array(cnt.length),Q=[];
+    for(let z=0;z<n;z++)for(let y=0;y<m;y++)for(let x=0;x<n;x++){const j=(z*m+y)*n+x,X=(x+.5)*C-R,Z=(z+.5)*C-R;if(cnt[j]>=MIN&&Math.hypot(X,Z)<b.w*.28&&(y+.5)*C<b.h){st[j]=1;Q.push(j)}}
+    const lo=[n,m,n],hi=[0,0,0];
+    for(let q=0;q<Q.length;q++){const j=Q[q],x=j%n,y=(j/n|0)%m,z=j/(n*m)|0;[x,y,z].forEach((v,i)=>{if(v<lo[i])lo[i]=v;if(v>hi[i])hi[i]=v});
+      for(let c=-1;c<2;c++)for(let e=-1;e<2;e++)for(let a=-1;a<2;a++){const X=x+a,Y=y+e,Z=z+c;if(X<0||Y<0||Z<0||X>=n||Y>=m||Z>=n)continue;const k=(Z*m+Y)*n+X;if(!st[k]&&cnt[k]>=MIN){st[k]=1;Q.push(k)}}}
+    if(Q.length<20||lo[0]<1||lo[2]<1||hi[0]>n-2||hi[2]>n-2||hi[1]>m-2)return null; // joined to something that runs off the edge
+    const x0=lo[0]*C-R,x1=(hi[0]+1)*C-R,z0=lo[2]*C-R,z1=(hi[2]+1)*C-R;
+    return{x:b.x+(x0+x1)/2,z:b.z+(z0+z1)/2,y:fl.y,w:Math.max(.08,Math.max(x1-x0,z1-z0)*1.08+.05),h:Math.max(.08,(hi[1]+1)*C*1.06+.03),n:b.n};
+  }
+  function fuse(g,m){
+    const {nx,ny,nz,vox,ox,oy,oz,trunc,T,W}=g,w=m.w,h=m.h,V=m.vp,A=m.uv;
       const src=m.f32?new Float32Array(m.buf):new Uint16Array(m.buf),D=new Float32Array(w*h);
       for(let i=0;i<D.length;i++)D[i]=src[i]*m.scale;
       // Drop pixels on depth edges: phones smear them between the object and the background.
@@ -163,30 +236,8 @@ function workerMain(){
           }
         }
       }
-      postMessage({t:'fused',hits});
-    },
-    key(m){keys.push(m)},
-    preview(){
-      const {nx,ny,nz,T,W}=G,s=2,a=nx/s|0,b=ny/s|0,c=nz/s|0,F=new Float32Array(a*b*c);
-      for(let z=0,i=0;z<c;z++)for(let y=0;y<b;y++)for(let x=0;x<a;x++,i++){
-        const j=(z*s*ny+y*s)*nx+x*s;F[i]=W[j]>1&&G.oy+y*s*G.vox>.018?T[j]:NaN}
-      const q=nets(F,a,b,c,G.vox*s),n=normals(q.pos,q.idx);
-      postMessage({t:'preview',pos:q.pos,nor:n,idx:q.idx},[q.pos.buffer,n.buffer,q.idx.buffer]);
-    },
-    mesh(o){
-      const fl=findFloor();G.floor=fl.y;if(o.auto)o.trim=fl.trim;
-      const F=field(o);let {pos,idx}=nets(F,G.nx,G.ny,G.nz,G.vox);
-      if(idx.length)[pos,idx]=mainPiece(pos,idx);
-      // Everything below the cut is floor noise, so drop the flat base back down to floor level to keep the true height.
-      const base=[];if(o.mode==='solid')for(let i=1;i<pos.length;i+=3)if(pos[i]<G.floor+o.trim+G.vox*.8)base.push(i);
-      smooth(pos,idx,o.smooth);for(const i of base)pos[i]=G.floor;
-      const nor=normals(pos,idx);if(o.flip)flip=!flip;
-      const col=colour(pos,nor,idx);
-      for(let i=1;i<pos.length;i+=3)pos[i]-=G.floor;
-      postMessage({t:'mesh',pos,nor,idx,col,id:o.id,trim:o.trim},[pos.buffer,nor.buffer,idx.buffer,col.buffer]);
-    }
-  };
-  onmessage=e=>{try{api[e.data.t](e.data)}catch(x){postMessage({t:'error',msg:String(x&&x.message||x)})}};
+      return hits;
+  }
 
   // The outer edge of the box should show bare floor. Its height there is the true floor level.
   function findFloor(){
@@ -215,12 +266,14 @@ function workerMain(){
     for(let k=0;k<steps;k++){const end=tail;while(head<end){const i=q[head++];for(const d of D){const j=i+d;if(inB[j]&&!st[j]){st[j]=2;q[tail++]=j}}}}
     head=tail=0;
     for(let z=1;z<nz-1;z++)for(let y=y0;y<ny-1;y++)for(let x=1;x<nx-1;x++)
-      if(z===1||z===nz-2||x===1||x===nx-2||y===ny-2){const i=z*sz+y*sy+x;if(!st[i]){st[i]=3;q[tail++]=i}}
+      // Start from free space on the walls and unseen space along the box edges. An unseen patch in the middle
+      // of a wall is where the box slices the object, and stays solid.
+      {const e=(z===1||z===nz-2)+(x===1||x===nx-2)+(y===ny-2);if(e){const i=z*sz+y*sy+x;if(!st[i]&&(e>1||free(i))){st[i]=3;q[tail++]=i}}}
     while(head<tail){const i=q[head++],fr=free(i);for(const d of D){const j=i+d;if(inB[j]&&!st[j]&&(!fr||seen(j))){st[j]=3;q[tail++]=j}}}
     head=0;
     for(let k=0;k<steps;k++){const end=tail;while(head<end){const i=q[head++],fr=free(i);for(const d of D){const j=i+d;if(inB[j]&&st[j]!==1&&st[j]!==3&&(!fr||seen(j))){st[j]=3;q[tail++]=j}}}}
     for(let z=0,i=0;z<nz;z++)for(let y=0;y<ny;y++)for(let x=0;x<nx;x++,i++){
-      if(!x||!y||!z||x===nx-1||y===ny-1||z===nz-1){F[i]=1;continue}
+      if(x<2||y<2||z<2||x>nx-3||y>ny-3||z>nz-3){F[i]=1;continue}
       const v=W[i]>=MIN?T[i]:st[i]===3?1:-1,cut=(low-(oy+y*vox))/trunc;
       F[i]=v>cut?v:Math.min(1,cut);
     }
@@ -266,7 +319,7 @@ function workerMain(){
     for(let t=0;t<I.length;t+=3){const a=f(I[t]);p[f(I[t+1])]=a;p[f(I[t+2])]=a}
     const cnt=new Float32Array(n),R=G.nx*G.vox*.3;let best=0;
     for(let i=0;i<n;i++){const x=Math.round((P[i*3]-G.ox)/G.vox),y=Math.round((P[i*3+1]-G.oy)/G.vox),z=Math.round((P[i*3+2]-G.oz)/G.vox),j=(z*G.ny+y)*G.nx+x;
-      if(!(G.W[j]>1.5&&Math.abs(G.T[j])<1.5))continue;const r=f(i);cnt[r]+=Math.exp(-(P[i*3]**2+P[i*3+2]**2)/(R*R));if(cnt[r]>cnt[best])best=r}
+      if(!(G.W[j]>1.5&&Math.abs(G.T[j])<1.5))continue;const r=f(i);cnt[r]+=Math.exp(-((P[i*3]-G.box.x)**2+(P[i*3+2]-G.box.z)**2)/(R*R));if(cnt[r]>cnt[best])best=r}
     best=f(best);
     const map=new Int32Array(n).fill(-1),Q=[],J=[];
     for(let t=0;t<I.length;t+=3)if(f(I[t])===best)for(let k=0;k<3;k++){const v=I[t+k];if(map[v]<0){map[v]=Q.length/3;Q.push(P[v*3],P[v*3+1],P[v*3+2])}J.push(map[v])}
@@ -382,6 +435,7 @@ function view(){
   const d=e.map((v,i)=>v-cam.t[i]),l=Math.hypot(...d),eye=d.map(v=>v/l);
   if(model&&model.g)drawMesh(model.g,m,eye,[.93,.91,.86,1],opts.look);
   else if(preview)drawMesh(preview,m,eye,[1,.82,.17,1],0);
+  if(rb&&$('boxed').open&&!$('result').hidden)drawLines(boxLines(rb.w,rb.h),mul(m,new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,rb.x,0,rb.z,1])),[1,1,1,1]);
 }
 {const pt=new Map();let last=null;const st=$('stage');
   const state=()=>{const a=[...pt.values()];return a.length>1?{x:(a[0].x+a[1].x)/2,y:(a[0].y+a[1].y)/2,d:Math.hypot(a[0].x-a[1].x,a[0].y-a[1].y)}:a[0]&&{x:a[0].x,y:a[0].y,d:0}};
@@ -394,10 +448,7 @@ function view(){
 }
 
 /* grid set-up and mesh building */
-function newGrid(W,H,N){
-  const vox=Math.max(W,H)/N,pad=Math.max(4,Math.ceil(.05/vox)),nx=Math.ceil(W/vox)+3,ny=Math.ceil(H/vox)+pad+2;
-  worker.postMessage({t:'init',nx,ny,nz:nx,vox,ox:-(nx-1)/2*vox,oy:-pad*vox,oz:-(nx-1)/2*vox,trunc:Math.max(4*vox,.015)});
-}
+function newGrid(w,h,n){worker.postMessage({t:'init',w,h,n,x:0,y:0,z:0})}
 function build(extra){
   $('dims').textContent='Building…';for(const b of['glb','stl','ply'])$(b).disabled=true;
   worker.postMessage({t:'mesh',id:++meshId,mode:opts.mode,trim:$('trim').value/1000,smooth:+$('smooth').value,fill:+$('fill').value,...extra});
@@ -408,7 +459,8 @@ worker.onmessage=e=>{
   const m=e.data;(waiters[m.t]||[]).splice(0).forEach(r=>r(m));
   if(m.t==='fused'){scan.busy=false;scan.hits=m.hits}
   else if(m.t==='preview'){scan.prevBusy=false;if(gl){preview=upload(m,preview);dirty=true}}
-  else if(m.t==='mesh'){if(m.id===meshId){$('trim').value=Math.round(m.trim*1000);labels();showMesh(m)}}
+  else if(m.t==='mesh'){if(m.id===meshId){$('trim').value=Math.round(m.trim*1000);syncBox(m.box);labels();showMesh(m)}}
+  else if(m.t==='progress'){$('dims').textContent='Building… '+Math.round(m.p*100)+'%'}
   else if(m.t==='error'){scan.busy=scan.prevBusy=false;$('dims').textContent='Something went wrong';$('info').textContent=m.msg}
 };
 function showMesh(m){
@@ -445,7 +497,7 @@ async function startScan(){
     ref=await s.requestReferenceSpace('local');viewerSpace=await s.requestReferenceSpace('viewer');
     hitSource=null;try{hitSource=await s.requestHitTestSource({space:viewerSpace})}catch(e){}
     binding=null;try{binding=new XRWebGLBinding(s,gl)}catch(e){}
-    session=s;box={x:0,y:0,z:0,yaw:0,ok:false};preview=null;
+    session=s;box={x:0,y:0,z:0,y0:0,yaw:0,W:.4,H:.4,ok:false,manual:false};cells.clear();tap=null;preview=null;
     Object.assign(scan,{busy:false,prevBusy:false,hits:0,frames:0,sincePrev:0,cov:new Uint16Array(SECT*2),keys:[],last:null,t:0,pos:null,speed:0,turn:0,done:false,depthSeen:0,t0:performance.now(),dots:null,dn:0,dv:0,di:0,tick:0,dsize:''});session0=opts.dtype+' '+(s.depthDataFormat||'')+(s.depthType?' '+s.depthType:'');
     setStage('aim');s.addEventListener('end',ended);s.requestAnimationFrame(onXR);
   }catch(e){
@@ -453,23 +505,25 @@ async function startScan(){
     say('The scanner could not start',e.name==='NotSupportedError'?'Chrome says this phone is not giving it live depth. Update Chrome and Google Play Services for AR from the Play Store, then reload.':e.name==='NotAllowedError'||e.name==='SecurityError'?'Camera or AR permission was refused. Allow it from the icon beside the web address, then try again.':(e.message||String(e)));
   }
 }
-function setStage(s){stage=s;$('go').textContent={aim:'Place box',adjust:'Start capture',scan:'Finish'}[s];$('sizes').hidden=s!=='adjust';$('ring').style.display=s==='scan'?'':'none'}
-const boxW=()=>$('bw').value/100,boxH=()=>$('bh').value/100;
+function setStage(s){stage=s;$('go').textContent={aim:'Box the middle',adjust:'Start capture',scan:'Finish'}[s];$('cancel').textContent=s==='adjust'?'Back':'Cancel';
+  $('sizes').hidden=true;$('tune').hidden=s!=='adjust';$('tune').textContent='Adjust';$('ring').style.display=s==='scan'?'':'none'}
+const boxW=()=>box.W,boxH=()=>box.H;
+function showSizes(){$('bw').value=Math.round(box.W*100);$('bh').value=Math.round(box.H*100);$('by').value=Math.round((box.y-box.y0)*100);labels()}
+$('tune').onclick=()=>{$('sizes').hidden=!$('sizes').hidden;$('tune').textContent=$('sizes').hidden?'Adjust':'Hide'};
 $('go').onclick=()=>{
-  if(stage==='aim'){if(box.ok){snapFloor();box.y0=box.y;$('by').value=0;labels();setStage('adjust')}}
-  else if(stage==='adjust'){newGrid(boxW(),boxH(),opts.quality);scan.w=boxW();scan.h=boxH();setStage('scan');drawRing(0,0)}
+  if(stage==='aim')tap={x:.5,y:.5};
+  else if(stage==='adjust'){newGrid(box.W,box.H,opts.quality);scan.w=box.W;scan.h=box.H;setStage('scan');drawRing(0,0)}
   else{scan.done=true;session.end()}
 };
-$('cancel').onclick=()=>{scan.frames=0;scan.done=false;if(session)session.end()};
+$('cancel').onclick=()=>{if(stage==='adjust'){box.ok=false;setStage('aim');return}scan.frames=0;scan.done=false;if(session)session.end()};
 
 function ended(){
   session=null;$('hud').classList.remove('on');$('start').disabled=false;dirty=true;
-  if(scan.done||scan.frames>=25){sampleOnly=false;model=null;gridPts=[];showResult();build({auto:true})}
+  if(scan.done||scan.frames>=25){sampleOnly=false;model=null;gridPts=[];showResult();build({t:'finish',auto:true,manual:box.manual})}
   else if(stage==='scan')say('Scan cancelled','Nothing was kept. Start again whenever you like.');
   if(!model&&sampleOnly)demo();
 }
-function boxLines(){const w=boxW()/2,h=boxH(),p=[],c=[[-w,-w],[w,-w],[w,w],[-w,w]];for(let i=0;i<4;i++){const a=c[i],b=c[(i+1)%4];p.push(a[0],0,a[1],b[0],0,b[1],a[0],h,a[1],b[0],h,b[1],a[0],0,a[1],a[0],h,a[1])}return p}
-const reticle=(()=>{const p=[];for(let i=0;i<=32;i++){const a=i/32*Math.PI*2;p.push(.035*Math.cos(a),.001,.035*Math.sin(a))}return p})();
+function boxLines(W=boxW(),h=boxH()){const w=W/2,p=[],c=[[-w,-w],[w,-w],[w,w],[-w,w]];for(let i=0;i<4;i++){const a=c[i],b=c[(i+1)%4];p.push(a[0],0,a[1],b[0],0,b[1],a[0],h,a[1],b[0],h,b[1],a[0],0,a[1],a[0],h,a[1])}return p}
 
 function onXR(t,frame){
   if(!session)return;session.requestAnimationFrame(onXR);
@@ -482,21 +536,14 @@ function onXR(t,frame){
   let depth=null;try{depth=frame.getDepthInformation(v)}catch(e){}
   if(depth)scan.depthSeen++;
 
-  if(stage==='aim'){
-    let p=null;if(depth&&box.ok&&scan.tick++%4===0)readDots(depth);
-    if(hitSource)for(const h of frame.getHitTestResults(hitSource)){const q=h.getPose(ref);if(q&&q.transform.matrix[5]>.8){p=q.transform.position;break}}
-    // AR planes can be seen through tables. If depth says something is nearer, trust depth.
-    if(depth){const a=[];for(const[x,y]of[[.5,.5],[.46,.5],[.54,.5],[.5,.48],[.5,.52]]){let d=0;try{d=depth.getDepthInMeters(x,y)}catch(e){}if(d>.1&&d<4)a.push(d)}
-      if(a.length>2){a.sort((x,y)=>x-y);const d=a[a.length>>1],o=v.transform.matrix,h=p?-(o[8]*(p.x-cp.x)+o[9]*(p.y-cp.y)+o[10]*(p.z-cp.z)):9;
-        if(!p||h-d>.12*d+.04){const q=rayPoint(0,0,d);p=box.ok?{x:q.x,y:box.y+(q.y-box.y)*.25,z:q.z}:q}}}
-    if(p){const yaw=Math.atan2(cp.x-p.x,cp.z-p.z);Object.assign(box,{x:p.x,y:p.y,z:p.z,yaw,ok:true})}
-    $('go').disabled=!box.ok;
-    hint(box.ok?'Aim at the surface right beside the object, then place the box':'Point at the floor or table and move slowly from side to side');
-  }else{
-    if(depth&&scan.tick++%2===0)readDots(depth);
-    if(stage==='adjust')hint(scan.dots&&scan.dots.inside<25?'Drag the box over the object, then sway side to side until yellow dots cover it':'Yellow dots are what will be scanned. Drag and size the box so they cover the object.');
+  if(depth&&(stage!=='scan'||scan.tick%2===0))readDots(depth);
+  scan.tick++;
+  if(stage!=='scan'){
+    if(tap&&depth)pickObject(depth,frame);
+    else if(stage==='adjust'&&!box.manual&&scan.tick%24===0){const f=fitObject(box.seed,box.yaw);if(f)applyFit(f,.5)} // the box keeps improving as more of the object is seen
+    if(stage==='aim')hint(scan.miss?scan.miss:cells.size<150?'Sway the phone slowly from side to side':'Tap the object');
+    else hint(box.manual?'Drag to move it, pinch to resize it. Tap the object to start over.':box.guess?'I could not find its edges. Drag the box into place and pinch to resize it.':'Sway around a little and the box will settle. Start when it fits.');
   }
-
   const M=mul(VP,boxMat(box));
   if(stage==='scan')capture(t,frame,v,depth,M,pose);
   // capture() may have used another framebuffer
@@ -504,23 +551,63 @@ function onXR(t,frame){
   if(box.ok){
     if(preview&&stage==='scan')drawMesh(preview,M,norm(toBox(box,cp)),[1,.82,.17,.8],0);
     drawLines(boxLines(),M,[1,1,1,1]);
-    if(scan.dots&&stage==='adjust'){if(scan.dots.out.length)drawLines(scan.dots.out,VP,[1,1,1,.45],gl.POINTS,5);if(scan.dots.in.length)drawLines(scan.dots.in,VP,[1,.82,.17,1],gl.POINTS,11)}
-    if(stage==='aim')drawLines(reticle,M,[1,.82,.17,1],gl.LINE_STRIP);
   }
+  if(scan.dots&&stage!=='scan'){if(scan.dots.out.length)drawLines(scan.dots.out,VP,[1,1,1,.45],gl.POINTS,5);if(scan.dots.in.length)drawLines(scan.dots.in,VP,[1,.82,.17,1],gl.POINTS,11)}
+}
+
+/* Tap to box. Dots gathered while the phone sways are kept as 3 cm cells in room coordinates. */
+const cells=new Map(),CELL=.03;let tap=null;
+const ckey=(x,y,z)=>(x+512)+(y+512)*1024+(z+512)*1048576,cpos=k=>[k%1024-512,Math.floor(k/1024)%1024-512,Math.floor(k/1048576)-512];
+function pickObject(depth,frame){
+  const t=tap;tap=null;let d=0;const a=[];
+  for(const[x,y]of[[0,0],[.02,0],[-.02,0],[0,.012],[0,-.012]]){try{const v=depth.getDepthInMeters(Math.min(1,Math.max(0,t.x+x)),Math.min(1,Math.max(0,t.y+y)));if(v>.1&&v<5)a.push(v)}catch(e){}}
+  if(a.length){a.sort((p,q)=>p-q);d=a[a.length>>1]}
+  if(!d){scan.miss='No depth there yet. Sway slowly from side to side, then tap again.';setTimeout(()=>scan.miss='',2500);return}
+  const seed=rayPoint(t.x*2-1,1-t.y*2,d),f=fitObject(seed),c=lastView.cp;
+  scan.miss='';box.manual=false;box.guess=!f;box.seed=seed;
+  if(f)applyFit(f,1);
+  else{let y=seed.y;if(hitSource&&stage==='aim'&&Math.abs(t.x-.5)+Math.abs(t.y-.5)<.1)for(const h of frame.getHitTestResults(hitSource)){const q=h.getPose(ref);if(q&&q.transform.matrix[5]>.8&&seed.y-q.transform.position.y<.5&&seed.y>=q.transform.position.y-.03){y=q.transform.position.y;break}}
+    Object.assign(box,{x:seed.x,y,y0:y,z:seed.z,yaw:Math.atan2(c.x-seed.x,c.z-seed.z),W:.4,H:.4,manual:true,ok:true})}
+  if(stage==='aim')setStage('adjust');showSizes();
+}
+function applyFit(f,k){for(const n of['x','y','z','W','H'])box[n]+=(f[n]-box[n])*k;if(k===1)box.yaw=f.yaw;box.y0=box.y;box.ok=true;showSizes()}
+function fitObject(seed,yaw){
+  // 1. The surface it stands on: the height, at or below the tap, where most cells near it lie.
+  const H=new Map(),pts=[];
+  for(const[k,v]of cells){if(v[0]<2)continue;const[x,,z]=cpos(k),X=(x+.5)*CELL,Z=(z+.5)*CELL,y=v[1]/v[0],q=Math.hypot(X-seed.x,Z-seed.z);if(q>1.3)continue;pts.push([X,y,Z,k]);
+    if(q<.7&&y<seed.y+.05&&y>seed.y-1.3){const b=Math.round(y/.02),w=Math.exp(-q/.35);H.set(b,(H.get(b)||0)+w)}}
+  let best=null,bs=0;for(const b of H.keys()){const w=H.get(b)+.6*((H.get(b-1)||0)+(H.get(b+1)||0));if(w>bs){bs=w;best=b}}
+  if(best===null||bs<5)return null;
+  let fs=0,fn=0;for(const p of pts)if(Math.abs(p[1]-best*.02)<.025&&Math.hypot(p[0]-seed.x,p[2]-seed.z)<.7){fs+=p[1];fn++}
+  const floor=fs/fn,up=new Map();let s=null,sd=.35;
+  for(const p of pts)if(p[1]>floor+.032){up.set(p[3],p);const q=Math.hypot(p[0]-seed.x,p[1]-seed.y,p[2]-seed.z);if(q<sd){sd=q;s=p}}
+  if(!s)return null;
+  // 2. Everything joined to the tapped spot above that surface.
+  const Q=[s],seen=new Set([s[3]]);
+  for(let i=0;i<Q.length;i++){const[x,y,z]=cpos(Q[i][3]);for(let a=-1;a<2;a++)for(let b=-1;b<2;b++)for(let c=-1;c<2;c++){const k=ckey(x+a,y+b,z+c),p=up.get(k);
+    if(p&&!seen.has(k)&&Math.hypot(p[0]-seed.x,p[2]-seed.z)<1){seen.add(k);Q.push(p)}}}
+  if(Q.length<5)return null;
+  // 3. Only the near side is visible so far, so assume it is roughly as deep as it is wide.
+  const P=Q.map(p=>[p[0],p[2]]),c=lastView.cp;let mx=0,mz=0,top=floor;for(const p of Q){mx+=p[0]/Q.length;mz+=p[2]/Q.length;top=Math.max(top,p[1])}
+  const L=Math.hypot(mx-c.x,mz-c.z)||1,ux=(mx-c.x)/L,uz=(mz-c.z)/L,ext=(a,b)=>{let l=9,h=-9;for(const p of P){const v=p[0]*a+p[1]*b;if(v<l)l=v;if(v>h)h=v}return[l,h]};
+  const al=ext(ux,uz),ac=ext(uz,-ux),need=(ac[1]-ac[0])-(al[1]-al[0]);if(need>0)for(const p of P.slice())P.push([p[0]+ux*need,p[1]+uz*need]);
+  let o=null;for(let a=0;a<90;a+=yaw===undefined?6:90){const w=yaw===undefined?a*Math.PI/180:yaw,C=Math.cos(w),S=Math.sin(w),e=ext(C,-S),g=ext(S,C),W=Math.max(e[1]-e[0],g[1]-g[0]);if(!o||W<o.W-.002)o={W,yaw:w,lx:(e[0]+e[1])/2,lz:(g[0]+g[1])/2}}
+  const C=Math.cos(o.yaw),S=Math.sin(o.yaw);
+  return{x:C*o.lx+S*o.lz,z:-S*o.lx+C*o.lz,y:floor,yaw:o.yaw,W:Math.min(1.8,(o.W+CELL)*1.1+.04),H:Math.min(2,(top-floor)*1.08+.05)};
 }
 // Sample the live depth image as world points, sorted into on-the-object and everything else.
 function readDots(depth){
-  const A=[],B=[],w=boxW()/2,h=boxH();let ok=0,n=0;
-  for(let j=0;j<56;j++)for(let i=0;i<28;i++){const x=(i+.5)/28,y=(j+.5)/56;let d=0;n++;try{d=depth.getDepthInMeters(x,y)}catch(e){}if(!(d>.05&&d<6))continue;ok++;
-    const p=rayPoint(x*2-1,1-y*2,d),q=toBox(box,p);(Math.abs(q[0])<w&&Math.abs(q[2])<w&&q[1]>.02&&q[1]<h?A:B).push(p.x,p.y,p.z)}
-  scan.dots={in:A,out:B,inside:A.length/3,valid:ok/n};
-  if(stage==='scan'){scan.dn++;scan.dv+=ok/n;scan.di+=A.length/3;scan.dsize=depth.width+'×'+depth.height}
-}
-// Shift the box onto the flat surface most dots lie on, so aiming at the object itself still works.
-function snapFloor(){
-  if(!scan.dots)return;const H=new Map(),P=scan.dots.in.concat(scan.dots.out);let best=null,n=0;
-  for(let i=0;i<P.length;i+=3){if(Math.hypot(P[i]-box.x,P[i+2]-box.z)>.45)continue;const y=P[i+1]-box.y;if(y<-.4||y>.06)continue;n++;const k=Math.round(y/.015),c=(H.get(k)||0)+1;H.set(k,c);if(best===null||c>H.get(best))best=k}
-  if(best!==null&&n>60&&H.get(best)>n*.2){let s=0,c=0;for(let i=0;i<P.length;i+=3){const y=P[i+1]-box.y;if(Math.hypot(P[i]-box.x,P[i+2]-box.z)<.45&&Math.abs(y-best*.015)<.02){s+=y;c++}}box.y+=s/c}
+  const NX=36,NY=72,A=[],B=[],w=boxW()/2,h=boxH(),D=new Float32Array(NX*NY);let ok=0;
+  for(let j=0;j<NY;j++)for(let i=0;i<NX;i++){let d=0;try{d=depth.getDepthInMeters((i+.5)/NX,(j+.5)/NY)}catch(e){}if(d>.05&&d<5){D[j*NX+i]=d;ok++}}
+  for(let j=0;j<NY;j++)for(let i=0;i<NX;i++){const k=j*NX+i,d=D[k];if(!d)continue;
+    const p=rayPoint((i+.5)/NX*2-1,1-(j+.5)/NY*2,d),q=toBox(box,p),inside=box.ok&&Math.abs(q[0])<w&&Math.abs(q[2])<w&&q[1]>.02&&q[1]<h;
+    if(inside||(i+j)%2===0)(inside?A:B).push(p.x,p.y,p.z);
+    if(stage==='scan'||d>3)continue;
+    const lim=.09*d+.01;if((i&&D[k-1]&&Math.abs(D[k-1]-d)>lim)||(i<NX-1&&D[k+1]&&Math.abs(D[k+1]-d)>lim))continue; // smeared edge
+    const c=ckey(Math.floor(p.x/CELL),Math.floor(p.y/CELL),Math.floor(p.z/CELL)),v=cells.get(c);if(v){v[0]++;v[1]+=p.y}else cells.set(c,[1,p.y])}
+  if(cells.size>60000)cells.clear();
+  scan.dots={in:A,out:B,inside:A.length/3,valid:ok/D.length};
+  if(stage==='scan'){scan.dn++;scan.dv+=ok/D.length;scan.di+=A.length/3;scan.dsize=depth.width+'×'+depth.height}
 }
 function rayPoint(x,y,d){const{P,m,cp}=lastView,a=(x+P[8])/P[0]*d,b=(y+P[9])/P[5]*d,c=-d;return{x:cp.x+m[0]*a+m[4]*b+m[8]*c,y:cp.y+m[1]*a+m[5]*b+m[9]*c,z:cp.z+m[2]*a+m[6]*b+m[10]*c}}
 
@@ -571,10 +658,19 @@ function grab(c){
   const me=document.createElementNS(NS,'circle');me.setAttribute('r',6);me.setAttribute('fill','#fff');me.setAttribute('stroke','#17150d');me.setAttribute('stroke-width',2);$('ring').append(me);
   window.drawRing=(az,el)=>{arcs.forEach((p,i)=>p.setAttribute('stroke',scan.cov[i]>3?'#ffd02b':'#ffffff66'));const r=el>38?25:40;me.setAttribute('cx',r*Math.sin(az));me.setAttribute('cy',r*Math.cos(az))};
 }
-{let d=null;const hud=$('hud'),floor=e=>{const x=e.clientX/hud.clientWidth*2-1,y=1-e.clientY/hud.clientHeight*2,q=rayPoint(x,y,1),c=lastView.cp,k=(box.y-c.y)/(q.y-c.y);return k>0&&k<8?[c.x+(q.x-c.x)*k,c.z+(q.z-c.z)*k]:null};
-  hud.addEventListener('pointerdown',e=>{if(stage==='adjust'&&lastView&&!e.target.closest('#dock')){d=floor(e)}});
-  hud.addEventListener('pointermove',e=>{if(!d)return;const p=floor(e);if(p){box.x+=p[0]-d[0];box.z+=p[1]-d[1];d=p}});
-  for(const t of['pointerup','pointercancel'])hud.addEventListener(t,()=>d=null)}
+{ // One finger drags the box along the surface, two resize it, a tap picks an object.
+  const hud=$('hud'),F=new Map();let d=null,pin=0,from=null;
+  const spot=e=>{const x=e.clientX/hud.clientWidth*2-1,y=1-e.clientY/hud.clientHeight*2,q=rayPoint(x,y,1),c=lastView.cp,k=(box.y-c.y)/(q.y-c.y);return k>0&&k<8?[c.x+(q.x-c.x)*k,c.z+(q.z-c.z)*k]:null};
+  const span=()=>{const[a,b]=[...F.values()];return Math.hypot(a[0]-b[0],a[1]-b[1])};
+  hud.addEventListener('pointerdown',e=>{if(!session||!lastView||stage==='scan'||e.target.closest('#dock'))return;F.set(e.pointerId,[e.clientX,e.clientY]);
+    if(F.size===1){from=[e.clientX,e.clientY];d=null}else{from=null;d=null;pin=span()}});
+  hud.addEventListener('pointermove',e=>{if(!F.has(e.pointerId))return;F.set(e.pointerId,[e.clientX,e.clientY]);if(stage!=='adjust')return;
+    if(F.size===2){const n=span(),k=n/(pin||n);pin=n;box.W=Math.max(.08,Math.min(1.8,box.W*k));box.H=Math.max(.05,Math.min(2,box.H*k));box.manual=true;showSizes();return}
+    if(from&&Math.hypot(e.clientX-from[0],e.clientY-from[1])<14)return;from=null;
+    const p=spot(e);if(p&&d){box.x+=p[0]-d[0];box.z+=p[1]-d[1];box.manual=true}d=p});
+  const end=e=>{if(!F.delete(e.pointerId))return;d=null;if(from&&!F.size&&e.type==='pointerup')tap={x:e.clientX/hud.clientWidth,y:e.clientY/hud.clientHeight};if(!F.size)from=null};
+  hud.addEventListener('pointerup',end);hud.addEventListener('pointercancel',end);
+}
 
 /* ---------- Sample scan: a made-up duck, run through exactly the same steps ---------- */
 function duck(x,y,z){
@@ -620,10 +716,13 @@ function showResult(){demoRun++;report();$('home').hidden=true;$('result').hidde
 $('again').onclick=()=>{$('home').hidden=false;$('result').hidden=true;$('real').value='';$('tag').textContent=sampleOnly?'Sample scan':'Your last scan';scrollTo(0,0)};
 $('start').onclick=startScan;
 for(const id of['quality','dtype','look','mode'])$(id).onclick=e=>{const b=e.target.closest('button');if(!b)return;for(const x of $(id).children)x.setAttribute('aria-pressed',x===b);opts[id]=isNaN(b.dataset.v)?b.dataset.v:+b.dataset.v;dirty=true;if(id==='mode')build()};
-let deb;const labels=()=>{$('trimV').textContent=$('trim').value+' mm';$('smoothV').textContent=$('smooth').value;$('fillV').textContent=$('fill').value+' mm';$('bwV').textContent=$('bw').value+' cm';$('bhV').textContent=$('bh').value+' cm';$('byV').textContent=$('by').value+' cm'};
+let rb=null,rbase={x:0,z:0};
+function syncBox(b){rb=b;rbase={x:b.x,z:b.z};$('rw').value=Math.round(b.w*100);$('rh').value=Math.round(b.h*100);$('rx').value=$('rz').value=0;dirty=true}
+for(const id of['rw','rh','rx','rz'])$(id).oninput=()=>{if(!rb)return;labels();rb={...rb,w:$('rw').value/100,h:$('rh').value/100,x:rbase.x+$('rx').value/100,z:rbase.z+$('rz').value/100};dirty=true;clearTimeout(deb);deb=setTimeout(()=>build({t:'rebox',box:rb}),500)};
+$('boxed').ontoggle=()=>dirty=true;$('refit').onclick=()=>build({t:'finish',auto:true,manual:false});
+let deb;const labels=()=>{$('trimV').textContent=$('trim').value+' mm';$('smoothV').textContent=$('smooth').value;$('fillV').textContent=$('fill').value+' mm';$('bwV').textContent=$('bw').value+' cm';$('bhV').textContent=$('bh').value+' cm';$('byV').textContent=$('by').value+' cm';for(const k of['rw','rh','rx','rz'])$(k+'V').textContent=$(k).value+' cm'};
 for(const id of['trim','smooth','fill'])$(id).oninput=()=>{labels();clearTimeout(deb);deb=setTimeout(build,250)};
-for(const id of['bw','bh'])$(id).oninput=labels;
-$('by').oninput=()=>{labels();if(box)box.y=box.y0+$('by').value/100};
+for(const id of['bw','bh','by'])$(id).oninput=()=>{labels();if(!box)return;box.manual=true;box.W=$('bw').value/100;box.H=$('bh').value/100;box.y=box.y0+$('by').value/100};
 $('flip').onclick=()=>build({flip:true});$('real').oninput=dims;labels();
 
 function save(data,ext,type){const b=new Blob(data,{type}),a=document.createElement('a'),d=new Date(),p=n=>String(n).padStart(2,'0');a.href=URL.createObjectURL(b);
