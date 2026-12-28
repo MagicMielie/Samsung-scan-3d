@@ -65,7 +65,7 @@ ol{padding-left:22px;margin:8px 0}li{margin-bottom:6px}
         </div>
         <div>
           <label id="dlabel">Depth</label>
-          <div class="seg" id="dtype" role="group" aria-labelledby="dlabel"><button data-v="raw" aria-pressed="true">Sharper</button><button data-v="smooth">Fewer gaps</button></div>
+          <div class="seg" id="dtype" role="group" aria-labelledby="dlabel"><button data-v="smooth" aria-pressed="true">Fewer gaps</button><button data-v="raw">Sharper, patchy</button></div>
         </div>
       </div>
       <div id="status"><b>Checking this phone…</b><span></span></div>
@@ -77,6 +77,7 @@ ol{padding-left:22px;margin:8px 0}li{margin-bottom:6px}
           <li>Slow movement. Go once around at object height, then once more looking down.</li>
         </ol>
       </details>
+      <p style="font-size:14px;margin:14px 0 0">Version 2</p>
     </section>
     <section id="result" hidden>
       <p style="margin:0;font-weight:600">Width × height × depth</p>
@@ -98,6 +99,7 @@ ol{padding-left:22px;margin:8px 0}li{margin-bottom:6px}
           <button id="flip">Flip photo colours</button>
         </div>
       </details>
+      <p id="report" style="font-size:14px;margin:16px 0 0"></p>
       <button id="again" style="width:100%;margin-top:14px">New scan</button>
     </section>
   </main>
@@ -110,6 +112,7 @@ ol{padding-left:22px;margin:8px 0}li{margin-bottom:6px}
     <div id="sizes">
       <label>Box width <span id="bwV"></span><input type="range" id="bw" min="10" max="180" value="40"></label>
       <label>Box height <span id="bhV"></span><input type="range" id="bh" min="10" max="200" value="40"></label>
+      <label>Move up or down <span id="byV"></span><input type="range" id="by" min="-30" max="30" value="0"></label>
     </div>
     <div class="row"><button id="cancel">Cancel</button><button class="main" id="go">Place box</button></div>
   </div>
@@ -128,6 +131,11 @@ function workerMain(){
       const {nx,ny,nz,vox,ox,oy,oz,trunc,T,W}=G,w=m.w,h=m.h,V=m.vp,A=m.uv;
       const src=m.f32?new Float32Array(m.buf):new Uint16Array(m.buf),D=new Float32Array(w*h);
       for(let i=0;i<D.length;i++)D[i]=src[i]*m.scale;
+      // Drop pixels on depth edges: phones smear them between the object and the background.
+      const bad=new Uint8Array(w*h);
+      for(let y=0,i=0;y<h;y++)for(let x=0;x<w;x++,i++){const d=D[i];if(!(d>0))continue;const lim=.05*d+.008;
+        if(x+1<w&&D[i+1]>0&&Math.abs(D[i+1]-d)>lim)bad[i]=bad[i+1]=1;if(y+1<h&&D[i+w]>0&&Math.abs(D[i+w]-d)>lim)bad[i]=bad[i+w]=1}
+      for(let i=0;i<D.length;i++)if(bad[i])D[i]=0;
       // One linear map from box coordinates to (column*w, row*w, w); w is distance from the camera plane.
       const U=[],R=[],C=[];
       for(let k=0;k<4;k++){
@@ -147,10 +155,11 @@ function workerMain(){
               const q=iv*w+iu,a=D[q],b=D[q+1],e=D[q+w],f=D[q+w+1],lo=Math.min(a,b,e,f),hi=Math.max(a,b,e,f);
               if(lo>0&&hi-lo<.04*d){const tx=su-iu,ty=sv-iv;d=(a*(1-tx)+b*tx)*(1-ty)+(e*(1-tx)+f*tx)*ty}
             }
-            const s=d-c;if(s<-trunc)continue;
-            const t=s>trunc?1:s/trunc,wt=Math.min(1,Math.max(.2,.5/(c*c))),o=W[i];
+            // Estimated depth wobbles by a few percent, so the band around the surface widens with distance.
+            const s=d-c,tr=Math.max(trunc,.012+.035*c);if(s<-tr)continue;
+            const t=(s>tr?tr:s)/trunc,near=Math.min(1,Math.max(.2,.5/(c*c))),wt=near*(s>=tr?.5:s<-vox?Math.max(.15,1+(s+vox)/tr):1),o=W[i];
             T[i]=(T[i]*o+t*wt)/(o+wt);W[i]=Math.min(60,o+wt);
-            if(t<.5&&py>.01)hits++;
+            if(t<.5&&py>.02)hits++;
           }
         }
       }
@@ -160,27 +169,38 @@ function workerMain(){
     preview(){
       const {nx,ny,nz,T,W}=G,s=2,a=nx/s|0,b=ny/s|0,c=nz/s|0,F=new Float32Array(a*b*c);
       for(let z=0,i=0;z<c;z++)for(let y=0;y<b;y++)for(let x=0;x<a;x++,i++){
-        const j=(z*s*ny+y*s)*nx+x*s;F[i]=W[j]>1&&G.oy+y*s*G.vox>.006?T[j]:NaN}
+        const j=(z*s*ny+y*s)*nx+x*s;F[i]=W[j]>1&&G.oy+y*s*G.vox>.018?T[j]:NaN}
       const q=nets(F,a,b,c,G.vox*s),n=normals(q.pos,q.idx);
       postMessage({t:'preview',pos:q.pos,nor:n,idx:q.idx},[q.pos.buffer,n.buffer,q.idx.buffer]);
     },
     mesh(o){
+      const fl=findFloor();G.floor=fl.y;if(o.auto)o.trim=fl.trim;
       const F=field(o);let {pos,idx}=nets(F,G.nx,G.ny,G.nz,G.vox);
-      if(idx.length)[pos,idx]=largest(pos,idx);
+      if(idx.length)[pos,idx]=mainPiece(pos,idx);
       // Everything below the cut is floor noise, so drop the flat base back down to floor level to keep the true height.
-      const base=[];if(o.mode==='solid')for(let i=1;i<pos.length;i+=3)if(pos[i]<o.trim+G.vox*.8)base.push(i);
-      smooth(pos,idx,o.smooth);for(const i of base)pos[i]=0;
+      const base=[];if(o.mode==='solid')for(let i=1;i<pos.length;i+=3)if(pos[i]<G.floor+o.trim+G.vox*.8)base.push(i);
+      smooth(pos,idx,o.smooth);for(const i of base)pos[i]=G.floor;
       const nor=normals(pos,idx);if(o.flip)flip=!flip;
       const col=colour(pos,nor,idx);
-      postMessage({t:'mesh',pos,nor,idx,col,id:o.id},[pos.buffer,nor.buffer,idx.buffer,col.buffer]);
+      for(let i=1;i<pos.length;i+=3)pos[i]-=G.floor;
+      postMessage({t:'mesh',pos,nor,idx,col,id:o.id,trim:o.trim},[pos.buffer,nor.buffer,idx.buffer,col.buffer]);
     }
   };
   onmessage=e=>{try{api[e.data.t](e.data)}catch(x){postMessage({t:'error',msg:String(x&&x.message||x)})}};
 
+  // The outer edge of the box should show bare floor. Its height there is the true floor level.
+  function findFloor(){
+    const {nx,ny,nz,vox,oy,T,W}=G,e=Math.max(2,Math.round(nx*.1)),H=[],top=Math.min(ny-1,Math.ceil((.08-oy)/vox));
+    for(let z=1;z<nz-1;z++)for(let x=1;x<nx-1;x++){if(x>e&&x<nx-1-e&&z>e&&z<nz-1-e)continue;
+      for(let y=top;y>0;y--){const a=(z*ny+y)*nx+x,b=a-nx;if(W[a]>1&&W[b]>1&&T[a]>=0&&T[b]<0){H.push(oy+(y-T[a]/(T[a]-T[b]))*vox);break}}}
+    if(H.length<40)return{y:0,trim:.012};
+    H.sort((a,b)=>a-b);const m=H[H.length>>1],p=H[H.length*.95|0];return{y:m,trim:Math.max(.006,Math.min(.04,Math.ceil((p-m)*1000+4)/1000))};
+  }
+
   // Signed field: negative inside, positive outside, NaN where the surface must stay open.
   function field(o){
     const {nx,ny,nz,vox,oy,trunc,T,W}=G,n=T.length,F=new Float32Array(n),MIN=1.5,sx=1,sy=nx,sz=nx*ny;
-    const y0=Math.max(1,Math.ceil((o.trim-oy)/vox));
+    const low=G.floor+o.trim,y0=Math.max(1,Math.ceil((low-oy)/vox));
     if(o.mode==='seen'){
       for(let z=0,i=0;z<nz;z++)for(let y=0;y<ny;y++)for(let x=0;x<nx;x++,i++)F[i]=W[i]>=MIN&&y>=y0?T[i]:NaN;
       return F;
@@ -201,7 +221,7 @@ function workerMain(){
     for(let k=0;k<steps;k++){const end=tail;while(head<end){const i=q[head++],fr=free(i);for(const d of D){const j=i+d;if(inB[j]&&st[j]!==1&&st[j]!==3&&(!fr||seen(j))){st[j]=3;q[tail++]=j}}}}
     for(let z=0,i=0;z<nz;z++)for(let y=0;y<ny;y++)for(let x=0;x<nx;x++,i++){
       if(!x||!y||!z||x===nx-1||y===ny-1||z===nz-1){F[i]=1;continue}
-      const v=W[i]>=MIN?T[i]:st[i]===3?1:-1,cut=(o.trim-(oy+y*vox))/trunc;
+      const v=W[i]>=MIN?T[i]:st[i]===3?1:-1,cut=(low-(oy+y*vox))/trunc;
       F[i]=v>cut?v:Math.min(1,cut);
     }
     return F;
@@ -239,12 +259,15 @@ function workerMain(){
     for(let i=0;i<N.length;i+=3){const l=Math.hypot(N[i],N[i+1],N[i+2])||1;N[i]/=l;N[i+1]/=l;N[i+2]/=l}
     return N;
   }
-  function largest(P,I){
+  // Keep the piece with the most measured surface near the middle of the box, not unseen lumps in its corners.
+  function mainPiece(P,I){
     const n=P.length/3,p=new Int32Array(n);for(let i=0;i<n;i++)p[i]=i;
     const f=a=>{while(p[a]!==a){p[a]=p[p[a]];a=p[a]}return a};
     for(let t=0;t<I.length;t+=3){const a=f(I[t]);p[f(I[t+1])]=a;p[f(I[t+2])]=a}
-    const cnt=new Int32Array(n);let best=0;
-    for(let t=0;t<I.length;t+=3){const r=f(I[t]);if(++cnt[r]>cnt[best])best=r}
+    const cnt=new Float32Array(n),R=G.nx*G.vox*.3;let best=0;
+    for(let i=0;i<n;i++){const x=Math.round((P[i*3]-G.ox)/G.vox),y=Math.round((P[i*3+1]-G.oy)/G.vox),z=Math.round((P[i*3+2]-G.oz)/G.vox),j=(z*G.ny+y)*G.nx+x;
+      if(!(G.W[j]>1.5&&Math.abs(G.T[j])<1.5))continue;const r=f(i);cnt[r]+=Math.exp(-(P[i*3]**2+P[i*3+2]**2)/(R*R));if(cnt[r]>cnt[best])best=r}
+    best=f(best);
     const map=new Int32Array(n).fill(-1),Q=[],J=[];
     for(let t=0;t<I.length;t+=3)if(f(I[t])===best)for(let k=0;k<3;k++){const v=I[t+k];if(map[v]<0){map[v]=Q.length/3;Q.push(P[v*3],P[v*3+1],P[v*3+2])}J.push(map[v])}
     return[new Float32Array(Q),new Uint32Array(J)];
@@ -300,7 +323,7 @@ function workerMain(){
 /* ---------- Page ---------- */
 const $=id=>document.getElementById(id);
 const worker=new Worker(URL.createObjectURL(new Blob(['('+workerMain+')()'],{type:'text/javascript'})));
-const opts={quality:128,dtype:'raw',look:1,mode:'solid'};
+const opts={quality:128,dtype:'smooth',look:1,mode:'solid'};
 let model=null,preview=null,sampleOnly=true,meshId=0;
 
 /* matrices, column-major */
@@ -372,7 +395,7 @@ function view(){
 
 /* grid set-up and mesh building */
 function newGrid(W,H,N){
-  const vox=Math.max(W,H)/N,pad=4,nx=Math.ceil(W/vox)+3,ny=Math.ceil(H/vox)+pad+2;
+  const vox=Math.max(W,H)/N,pad=Math.max(4,Math.ceil(.05/vox)),nx=Math.ceil(W/vox)+3,ny=Math.ceil(H/vox)+pad+2;
   worker.postMessage({t:'init',nx,ny,nz:nx,vox,ox:-(nx-1)/2*vox,oy:-pad*vox,oz:-(nx-1)/2*vox,trunc:Math.max(4*vox,.015)});
 }
 function build(extra){
@@ -385,7 +408,7 @@ worker.onmessage=e=>{
   const m=e.data;(waiters[m.t]||[]).splice(0).forEach(r=>r(m));
   if(m.t==='fused'){scan.busy=false;scan.hits=m.hits}
   else if(m.t==='preview'){scan.prevBusy=false;if(gl){preview=upload(m,preview);dirty=true}}
-  else if(m.t==='mesh'){if(m.id===meshId)showMesh(m)}
+  else if(m.t==='mesh'){if(m.id===meshId){$('trim').value=Math.round(m.trim*1000);labels();showMesh(m)}}
   else if(m.t==='error'){scan.busy=scan.prevBusy=false;$('dims').textContent='Something went wrong';$('info').textContent=m.msg}
 };
 function showMesh(m){
@@ -400,6 +423,8 @@ function showMesh(m){
 const scaleOut=()=>{const v=parseFloat($('real').value);return v>0&&model?v/1000/model.size[1]:1};
 function dims(){if(!model)return;const k=scaleOut()*1000;$('dims').textContent=model.size.map(v=>Math.round(v*k)).join(' × ')+' mm';
   $('info').textContent=(model.idx.length/3).toLocaleString()+' triangles. Sizes are estimates until you enter a measured height.'}
+function report(){const n=scan.dn||1;$('report').textContent=`${scan.frames} depth frames at ${scan.dsize||'none'}, ${scan.keys.length} photos, depth over ${Math.round(scan.dv/n*100)||0}% of the view, ${Math.round(scan.di/n)||0} dots on the object, ${session0}`}
+let session0='';
 
 /* ---------- AR scan ---------- */
 const scan={busy:false,prevBusy:false,hits:0};
@@ -421,24 +446,25 @@ async function startScan(){
     hitSource=null;try{hitSource=await s.requestHitTestSource({space:viewerSpace})}catch(e){}
     binding=null;try{binding=new XRWebGLBinding(s,gl)}catch(e){}
     session=s;box={x:0,y:0,z:0,yaw:0,ok:false};preview=null;
-    Object.assign(scan,{busy:false,prevBusy:false,hits:0,frames:0,sincePrev:0,cov:new Uint16Array(SECT*2),keys:[],last:null,t:0,pos:null,speed:0,turn:0,done:false,depthSeen:0,t0:performance.now()});
+    Object.assign(scan,{busy:false,prevBusy:false,hits:0,frames:0,sincePrev:0,cov:new Uint16Array(SECT*2),keys:[],last:null,t:0,pos:null,speed:0,turn:0,done:false,depthSeen:0,t0:performance.now(),dots:null,dn:0,dv:0,di:0,tick:0,dsize:''});session0=opts.dtype+' '+(s.depthDataFormat||'')+(s.depthType?' '+s.depthType:'');
     setStage('aim');s.addEventListener('end',ended);s.requestAnimationFrame(onXR);
   }catch(e){
     $('hud').classList.remove('on');$('start').disabled=false;if(session)session.end().catch(()=>{});
     say('The scanner could not start',e.name==='NotSupportedError'?'Chrome says this phone is not giving it live depth. Update Chrome and Google Play Services for AR from the Play Store, then reload.':e.name==='NotAllowedError'||e.name==='SecurityError'?'Camera or AR permission was refused. Allow it from the icon beside the web address, then try again.':(e.message||String(e)));
   }
 }
-function setStage(s){stage=s;$('go').textContent={aim:'Place box',adjust:'Start capture',scan:'Finish'}[s];$('sizes').hidden=s==='scan';$('ring').style.display=s==='scan'?'':'none'}
+function setStage(s){stage=s;$('go').textContent={aim:'Place box',adjust:'Start capture',scan:'Finish'}[s];$('sizes').hidden=s!=='adjust';$('ring').style.display=s==='scan'?'':'none'}
 const boxW=()=>$('bw').value/100,boxH=()=>$('bh').value/100;
 $('go').onclick=()=>{
-  if(stage==='aim'){if(box.ok)setStage('adjust')}
+  if(stage==='aim'){if(box.ok){snapFloor();box.y0=box.y;$('by').value=0;labels();setStage('adjust')}}
   else if(stage==='adjust'){newGrid(boxW(),boxH(),opts.quality);scan.w=boxW();scan.h=boxH();setStage('scan');drawRing(0,0)}
   else{scan.done=true;session.end()}
 };
 $('cancel').onclick=()=>{scan.frames=0;scan.done=false;if(session)session.end()};
+
 function ended(){
   session=null;$('hud').classList.remove('on');$('start').disabled=false;dirty=true;
-  if(scan.done||scan.frames>=25){sampleOnly=false;model=null;gridPts=[];showResult();build()}
+  if(scan.done||scan.frames>=25){sampleOnly=false;model=null;gridPts=[];showResult();build({auto:true})}
   else if(stage==='scan')say('Scan cancelled','Nothing was kept. Start again whenever you like.');
   if(!model&&sampleOnly)demo();
 }
@@ -457,13 +483,19 @@ function onXR(t,frame){
   if(depth)scan.depthSeen++;
 
   if(stage==='aim'){
-    let p=null;
+    let p=null;if(depth&&box.ok&&scan.tick++%4===0)readDots(depth);
     if(hitSource)for(const h of frame.getHitTestResults(hitSource)){const q=h.getPose(ref);if(q&&q.transform.matrix[5]>.8){p=q.transform.position;break}}
-    if(!p&&depth){let d=0;try{d=depth.getDepthInMeters(.5,.5)}catch(e){}if(d>.1&&d<4)p=rayPoint(0,0,d)}
+    // AR planes can be seen through tables. If depth says something is nearer, trust depth.
+    if(depth){const a=[];for(const[x,y]of[[.5,.5],[.46,.5],[.54,.5],[.5,.48],[.5,.52]]){let d=0;try{d=depth.getDepthInMeters(x,y)}catch(e){}if(d>.1&&d<4)a.push(d)}
+      if(a.length>2){a.sort((x,y)=>x-y);const d=a[a.length>>1],o=v.transform.matrix,h=p?-(o[8]*(p.x-cp.x)+o[9]*(p.y-cp.y)+o[10]*(p.z-cp.z)):9;
+        if(!p||h-d>.12*d+.04){const q=rayPoint(0,0,d);p=box.ok?{x:q.x,y:box.y+(q.y-box.y)*.25,z:q.z}:q}}}
     if(p){const yaw=Math.atan2(cp.x-p.x,cp.z-p.z);Object.assign(box,{x:p.x,y:p.y,z:p.z,yaw,ok:true})}
     $('go').disabled=!box.ok;
-    hint(box.ok?'Aim at the surface the object stands on, then place the box':'Point at the floor or table and move slowly from side to side');
-  }else if(stage==='adjust')hint('Drag the box over the object. Set its size so everything fits inside.');
+    hint(box.ok?'Aim at the surface right beside the object, then place the box':'Point at the floor or table and move slowly from side to side');
+  }else{
+    if(depth&&scan.tick++%2===0)readDots(depth);
+    if(stage==='adjust')hint(scan.dots&&scan.dots.inside<25?'Drag the box over the object, then sway side to side until yellow dots cover it':'Yellow dots are what will be scanned. Drag and size the box so they cover the object.');
+  }
 
   const M=mul(VP,boxMat(box));
   if(stage==='scan')capture(t,frame,v,depth,M,pose);
@@ -471,8 +503,24 @@ function onXR(t,frame){
   gl.bindFramebuffer(gl.FRAMEBUFFER,layer.framebuffer);gl.viewport(vp.x,vp.y,vp.width,vp.height);
   if(box.ok){
     if(preview&&stage==='scan')drawMesh(preview,M,norm(toBox(box,cp)),[1,.82,.17,.8],0);
-    drawLines(boxLines(),M,[1,1,1,1]);if(stage==='aim')drawLines(reticle,M,[1,.82,.17,1],gl.LINE_STRIP);
+    drawLines(boxLines(),M,[1,1,1,1]);
+    if(scan.dots&&stage==='adjust'){if(scan.dots.out.length)drawLines(scan.dots.out,VP,[1,1,1,.45],gl.POINTS,5);if(scan.dots.in.length)drawLines(scan.dots.in,VP,[1,.82,.17,1],gl.POINTS,11)}
+    if(stage==='aim')drawLines(reticle,M,[1,.82,.17,1],gl.LINE_STRIP);
   }
+}
+// Sample the live depth image as world points, sorted into on-the-object and everything else.
+function readDots(depth){
+  const A=[],B=[],w=boxW()/2,h=boxH();let ok=0,n=0;
+  for(let j=0;j<56;j++)for(let i=0;i<28;i++){const x=(i+.5)/28,y=(j+.5)/56;let d=0;n++;try{d=depth.getDepthInMeters(x,y)}catch(e){}if(!(d>.05&&d<6))continue;ok++;
+    const p=rayPoint(x*2-1,1-y*2,d),q=toBox(box,p);(Math.abs(q[0])<w&&Math.abs(q[2])<w&&q[1]>.02&&q[1]<h?A:B).push(p.x,p.y,p.z)}
+  scan.dots={in:A,out:B,inside:A.length/3,valid:ok/n};
+  if(stage==='scan'){scan.dn++;scan.dv+=ok/n;scan.di+=A.length/3;scan.dsize=depth.width+'×'+depth.height}
+}
+// Shift the box onto the flat surface most dots lie on, so aiming at the object itself still works.
+function snapFloor(){
+  if(!scan.dots)return;const H=new Map(),P=scan.dots.in.concat(scan.dots.out);let best=null,n=0;
+  for(let i=0;i<P.length;i+=3){if(Math.hypot(P[i]-box.x,P[i+2]-box.z)>.45)continue;const y=P[i+1]-box.y;if(y<-.4||y>.06)continue;n++;const k=Math.round(y/.015),c=(H.get(k)||0)+1;H.set(k,c);if(best===null||c>H.get(best))best=k}
+  if(best!==null&&n>60&&H.get(best)>n*.2){let s=0,c=0;for(let i=0;i<P.length;i+=3){const y=P[i+1]-box.y;if(Math.hypot(P[i]-box.x,P[i+2]-box.z)<.45&&Math.abs(y-best*.015)<.02){s+=y;c++}}box.y+=s/c}
 }
 function rayPoint(x,y,d){const{P,m,cp}=lastView,a=(x+P[8])/P[0]*d,b=(y+P[9])/P[5]*d,c=-d;return{x:cp.x+m[0]*a+m[4]*b+m[8]*c,y:cp.y+m[1]*a+m[5]*b+m[9]*c,z:cp.z+m[2]*a+m[6]*b+m[10]*c}}
 
@@ -501,7 +549,8 @@ function capture(t,frame,v,depth,M,pose){
   const low=n(0),high=n(1);function n(b){let k=0;for(let i=0;i<SECT;i++)if(scan.cov[b*SECT+i]>3)k++;return k/SECT}
   drawRing(az,el);
   hint(fast?'Slow down':scan.depthSeen<1&&performance.now()-scan.t0>8000?'No depth yet. Keep moving gently sideways.':gap<.18?'Move back a little':gap>1.6+scan.w?'Move closer':
-    scan.frames>30&&scan.hits<150?'Not picking up much. More light or a patterned surface helps.':
+    scan.dots&&scan.dots.valid<.08?'The phone is losing depth. Keep moving sideways, in good light.':
+    scan.dots&&scan.dots.inside<15?'Not seeing the object. Point at the box from about half a metre away.':
     low<.8?'Circle the object slowly, keeping it in view':high<.8?'Now hold the phone higher and circle again, looking down':'Covered all round. Tap Finish.');
 }
 function grab(c){
@@ -567,13 +616,14 @@ async function demo(){
 
 /* ---------- Panel ---------- */
 function say(a,b){$('status').firstElementChild.textContent=a;$('status').lastElementChild.textContent=b}
-function showResult(){demoRun++;$('home').hidden=true;$('result').hidden=false;$('tag').textContent='Drag to turn. Pinch to zoom.';cam.spin=false;scrollTo(0,0)}
+function showResult(){demoRun++;report();$('home').hidden=true;$('result').hidden=false;$('tag').textContent='Drag to turn. Pinch to zoom.';cam.spin=false;scrollTo(0,0)}
 $('again').onclick=()=>{$('home').hidden=false;$('result').hidden=true;$('real').value='';$('tag').textContent=sampleOnly?'Sample scan':'Your last scan';scrollTo(0,0)};
 $('start').onclick=startScan;
 for(const id of['quality','dtype','look','mode'])$(id).onclick=e=>{const b=e.target.closest('button');if(!b)return;for(const x of $(id).children)x.setAttribute('aria-pressed',x===b);opts[id]=isNaN(b.dataset.v)?b.dataset.v:+b.dataset.v;dirty=true;if(id==='mode')build()};
-let deb;const labels=()=>{$('trimV').textContent=$('trim').value+' mm';$('smoothV').textContent=$('smooth').value;$('fillV').textContent=$('fill').value+' mm';$('bwV').textContent=$('bw').value+' cm';$('bhV').textContent=$('bh').value+' cm'};
+let deb;const labels=()=>{$('trimV').textContent=$('trim').value+' mm';$('smoothV').textContent=$('smooth').value;$('fillV').textContent=$('fill').value+' mm';$('bwV').textContent=$('bw').value+' cm';$('bhV').textContent=$('bh').value+' cm';$('byV').textContent=$('by').value+' cm'};
 for(const id of['trim','smooth','fill'])$(id).oninput=()=>{labels();clearTimeout(deb);deb=setTimeout(build,250)};
 for(const id of['bw','bh'])$(id).oninput=labels;
+$('by').oninput=()=>{labels();if(box)box.y=box.y0+$('by').value/100};
 $('flip').onclick=()=>build({flip:true});$('real').oninput=dims;labels();
 
 function save(data,ext,type){const b=new Blob(data,{type}),a=document.createElement('a'),d=new Date(),p=n=>String(n).padStart(2,'0');a.href=URL.createObjectURL(b);
