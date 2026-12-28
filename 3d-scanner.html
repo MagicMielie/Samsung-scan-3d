@@ -1,0 +1,613 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>3D scanner</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:light;--y:#ffd02b;--ink:#17150d;--soft:#5a4d12;--line:#17150d33;--white:#fff;--stage:#24221a}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%}
+body{background:var(--y);color:var(--ink);font:16px/1.5 Archivo,Roboto,"Segoe UI",system-ui,sans-serif;overflow-x:clip}
+h1{font-size:clamp(32px,9vw,46px);line-height:1.05;margin:0 0 8px;font-weight:800;letter-spacing:-.02em}
+p{margin:0 0 12px;max-width:62ch}
+[hidden]{display:none!important}
+button,.btn{font:inherit;font-weight:700;min-height:48px;padding:10px 18px;border-radius:8px;border:2px solid var(--ink);background:transparent;color:var(--ink);cursor:pointer}
+button.main{background:var(--ink);color:var(--white)}
+button:disabled{opacity:.45;cursor:default}
+button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid var(--white);outline-offset:2px}
+input[type=range]{width:100%;height:32px;margin:0;accent-color:var(--ink)}
+label{display:block;font-weight:600}
+label span{float:right;font-weight:500;font-variant-numeric:tabular-nums}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+
+#app{min-height:100%;display:grid;grid-template-rows:46svh auto}
+#stage{position:relative;background:var(--stage);touch-action:none;overflow:hidden}
+#gl{position:absolute;inset:0;width:100%;height:100%;display:block}
+#tag{position:absolute;left:16px;bottom:12px;color:#fff;font-size:14px;pointer-events:none;text-shadow:0 1px 3px #000}
+#panel{padding:22px 16px 32px;width:100%;max-width:620px}
+.row{display:flex;gap:10px;flex-wrap:wrap}.row>button{flex:1 1 130px}
+.stack{display:grid;gap:14px;margin:16px 0}
+.seg{display:flex;border:2px solid var(--ink);border-radius:8px;overflow:hidden}
+.seg button{flex:1;border:0;border-radius:0;padding:8px 6px;min-height:44px}
+.seg button[aria-pressed=true]{background:var(--ink);color:#fff}
+#status{border-top:2px solid var(--ink);margin-top:20px;padding-top:12px}
+#status b{display:block}
+#dims{font-size:26px;font-weight:800;line-height:1.15;font-variant-numeric:tabular-nums}
+details{border-top:2px solid var(--ink);padding-top:10px;margin-top:18px}
+summary{font-weight:700;min-height:36px;cursor:pointer}
+input[type=number]{font:inherit;width:120px;min-height:44px;padding:6px 10px;border:2px solid var(--ink);border-radius:8px;background:#fff;color:var(--ink)}
+ol{padding-left:22px;margin:8px 0}li{margin-bottom:6px}
+@media(min-width:900px){#app{grid-template-columns:1fr 440px;grid-template-rows:100vh}#panel{overflow:auto;padding:40px 28px}}
+
+#hud{position:fixed;inset:0;display:none;color:#fff;touch-action:none;user-select:none;-webkit-user-select:none}
+#hud.on{display:block}
+#hint{position:absolute;top:max(18px,env(safe-area-inset-top));left:16px;right:104px;font-size:19px;line-height:1.25;font-weight:700;text-shadow:0 1px 2px #000,0 0 12px #000b}
+#ring{position:absolute;top:12px;right:10px;width:88px;height:88px;filter:drop-shadow(0 1px 3px #000)}
+#dock{position:absolute;left:0;right:0;bottom:0;padding:14px 16px max(18px,env(safe-area-inset-bottom));background:#17150de0;display:grid;gap:10px}
+#dock input[type=range]{accent-color:var(--y)}
+#dock button{border-color:#fff;color:#fff}
+#dock button.main{background:var(--y);border-color:var(--y);color:var(--ink)}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stage"><canvas id="gl"></canvas><div id="tag"></div></div>
+  <main id="panel">
+    <section id="home">
+      <h1>Walk around it. Get a 3D model.</h1>
+      <p>Stand something on a floor or table, circle it with your phone, and save a coloured model or a printable STL. Everything stays on the phone.</p>
+      <div class="stack">
+        <button class="main" id="start" disabled>Start scanning</button>
+        <div>
+          <label id="qlabel">Detail</label>
+          <div class="seg" id="quality" role="group" aria-labelledby="qlabel"><button data-v="96">Fast</button><button data-v="128" aria-pressed="true">Normal</button><button data-v="176">Fine</button></div>
+        </div>
+        <div>
+          <label id="dlabel">Depth</label>
+          <div class="seg" id="dtype" role="group" aria-labelledby="dlabel"><button data-v="raw" aria-pressed="true">Sharper</button><button data-v="smooth">Fewer gaps</button></div>
+        </div>
+      </div>
+      <div id="status"><b>Checking this phone…</b><span></span></div>
+      <details><summary>What scans well</summary>
+        <ol>
+          <li>Objects from about 20 cm up to furniture size. Small parts lose their detail.</li>
+          <li>Matt surfaces with some pattern. Glass, mirrors, chrome and plain black or white scan badly.</li>
+          <li>Bright, even light, with the object standing still and space to walk right around it.</li>
+          <li>Slow movement. Go once around at object height, then once more looking down.</li>
+        </ol>
+      </details>
+    </section>
+    <section id="result" hidden>
+      <p style="margin:0;font-weight:600">Width × height × depth</p>
+      <div id="dims">Building…</div>
+      <p id="info" style="margin-top:6px"></p>
+      <div class="stack">
+        <div class="seg" id="look" role="group" aria-label="Appearance"><button data-v="1" aria-pressed="true">Colour</button><button data-v="0">Clay</button></div>
+        <div class="row"><button class="main" id="glb">Save GLB</button><button class="main" id="stl">Save STL</button><button id="ply">Save PLY</button></div>
+        <p style="margin:0;font-size:15px">GLB keeps the colour. STL is in millimetres for 3D printing.</p>
+      </div>
+      <details open><summary>Clean up</summary>
+        <div class="stack">
+          <div class="seg" id="mode" role="group" aria-label="Surface"><button data-v="solid" aria-pressed="true">Solid</button><button data-v="seen">Only what was seen</button></div>
+          <label>Cut above floor <span id="trimV"></span><input type="range" id="trim" min="0" max="60" value="8"></label>
+          <label>Smoothing <span id="smoothV"></span><input type="range" id="smooth" min="0" max="30" value="6"></label>
+          <label>Fill gaps <span id="fillV"></span><input type="range" id="fill" min="0" max="40" value="10"></label>
+          <label for="real">Real height in mm, if you measured it</label>
+          <input type="number" id="real" min="1" max="5000" inputmode="decimal" placeholder="optional">
+          <button id="flip">Flip photo colours</button>
+        </div>
+      </details>
+      <button id="again" style="width:100%;margin-top:14px">New scan</button>
+    </section>
+  </main>
+</div>
+
+<div id="hud">
+  <div id="hint"></div>
+  <svg id="ring" viewBox="-50 -50 100 100" aria-hidden="true"></svg>
+  <div id="dock">
+    <div id="sizes">
+      <label>Box width <span id="bwV"></span><input type="range" id="bw" min="10" max="180" value="40"></label>
+      <label>Box height <span id="bhV"></span><input type="range" id="bh" min="10" max="200" value="40"></label>
+    </div>
+    <div class="row"><button id="cancel">Cancel</button><button class="main" id="go">Place box</button></div>
+  </div>
+</div>
+
+<script>
+/* ---------- Worker: fuses depth images into a 3D grid, then turns the grid into a mesh ---------- */
+function workerMain(){
+  let G=null,keys=[],flip=null;
+  const api={
+    init(m){
+      G=m;const n=m.nx*m.ny*m.nz;
+      G.T=new Float32Array(n).fill(1);G.W=new Float32Array(n);keys=[];flip=null;
+    },
+    frame(m){
+      const {nx,ny,nz,vox,ox,oy,oz,trunc,T,W}=G,w=m.w,h=m.h,V=m.vp,A=m.uv;
+      const src=m.f32?new Float32Array(m.buf):new Uint16Array(m.buf),D=new Float32Array(w*h);
+      for(let i=0;i<D.length;i++)D[i]=src[i]*m.scale;
+      // One linear map from box coordinates to (column*w, row*w, w); w is distance from the camera plane.
+      const U=[],R=[],C=[];
+      for(let k=0;k<4;k++){
+        const cx=V[k*4],cy=V[k*4+1],cw=V[k*4+3],a=.5*cx+.5*cw,b=.5*cw-.5*cy;
+        U[k]=(A[0]*a+A[4]*b+A[12]*cw)*w;R[k]=(A[1]*a+A[5]*b+A[13]*cw)*h;C[k]=cw;
+      }
+      let hits=0;const du=U[0]*vox,dr=R[0]*vox,dc=C[0]*vox;
+      for(let z=0,i=0;z<nz;z++){const pz=oz+z*vox;
+        for(let y=0;y<ny;y++){const py=oy+y*vox;
+          let u=U[0]*ox+U[1]*py+U[2]*pz+U[3],r=R[0]*ox+R[1]*py+R[2]*pz+R[3],c=C[0]*ox+C[1]*py+C[2]*pz+C[3];
+          for(let x=0;x<nx;x++,i++,u+=du,r+=dr,c+=dc){
+            if(c<.05)continue;
+            const fu=u/c,fv=r/c;if(!(fu>=0&&fv>=0&&fu<w&&fv<h))continue;
+            let d=D[(fv|0)*w+(fu|0)];if(!(d>0))continue;
+            const su=fu-.5,sv=fv-.5,iu=su|0,iv=sv|0;
+            if(su>=0&&sv>=0&&iu<w-1&&iv<h-1){
+              const q=iv*w+iu,a=D[q],b=D[q+1],e=D[q+w],f=D[q+w+1],lo=Math.min(a,b,e,f),hi=Math.max(a,b,e,f);
+              if(lo>0&&hi-lo<.04*d){const tx=su-iu,ty=sv-iv;d=(a*(1-tx)+b*tx)*(1-ty)+(e*(1-tx)+f*tx)*ty}
+            }
+            const s=d-c;if(s<-trunc)continue;
+            const t=s>trunc?1:s/trunc,wt=Math.min(1,Math.max(.2,.5/(c*c))),o=W[i];
+            T[i]=(T[i]*o+t*wt)/(o+wt);W[i]=Math.min(60,o+wt);
+            if(t<.5&&py>.01)hits++;
+          }
+        }
+      }
+      postMessage({t:'fused',hits});
+    },
+    key(m){keys.push(m)},
+    preview(){
+      const {nx,ny,nz,T,W}=G,s=2,a=nx/s|0,b=ny/s|0,c=nz/s|0,F=new Float32Array(a*b*c);
+      for(let z=0,i=0;z<c;z++)for(let y=0;y<b;y++)for(let x=0;x<a;x++,i++){
+        const j=(z*s*ny+y*s)*nx+x*s;F[i]=W[j]>1&&G.oy+y*s*G.vox>.006?T[j]:NaN}
+      const q=nets(F,a,b,c,G.vox*s),n=normals(q.pos,q.idx);
+      postMessage({t:'preview',pos:q.pos,nor:n,idx:q.idx},[q.pos.buffer,n.buffer,q.idx.buffer]);
+    },
+    mesh(o){
+      const F=field(o);let {pos,idx}=nets(F,G.nx,G.ny,G.nz,G.vox);
+      if(idx.length)[pos,idx]=largest(pos,idx);
+      // Everything below the cut is floor noise, so drop the flat base back down to floor level to keep the true height.
+      const base=[];if(o.mode==='solid')for(let i=1;i<pos.length;i+=3)if(pos[i]<o.trim+G.vox*.8)base.push(i);
+      smooth(pos,idx,o.smooth);for(const i of base)pos[i]=0;
+      const nor=normals(pos,idx);if(o.flip)flip=!flip;
+      const col=colour(pos,nor,idx);
+      postMessage({t:'mesh',pos,nor,idx,col,id:o.id},[pos.buffer,nor.buffer,idx.buffer,col.buffer]);
+    }
+  };
+  onmessage=e=>{try{api[e.data.t](e.data)}catch(x){postMessage({t:'error',msg:String(x&&x.message||x)})}};
+
+  // Signed field: negative inside, positive outside, NaN where the surface must stay open.
+  function field(o){
+    const {nx,ny,nz,vox,oy,trunc,T,W}=G,n=T.length,F=new Float32Array(n),MIN=1.5,sx=1,sy=nx,sz=nx*ny;
+    const y0=Math.max(1,Math.ceil((o.trim-oy)/vox));
+    if(o.mode==='seen'){
+      for(let z=0,i=0;z<nz;z++)for(let y=0;y<ny;y++)for(let x=0;x<nx;x++,i++)F[i]=W[i]>=MIN&&y>=y0?T[i]:NaN;
+      return F;
+    }
+    // Flood inwards from the box walls. It may cross free or unseen space, but never goes from free into unseen
+    // space, so hidden undersides stay solid. The scanned shell is thickened first so small holes do not leak.
+    const steps=Math.round(o.fill/1000/vox),free=i=>W[i]>=MIN&&T[i]>=0,seen=i=>W[i]>=MIN;
+    const inB=new Uint8Array(n),st=new Uint8Array(n);let q=new Int32Array(n),head=0,tail=0;
+    for(let z=1;z<nz-1;z++)for(let y=1;y<ny-1;y++)for(let x=1;x<nx-1;x++){const i=z*sz+y*sy+x;if(y>=y0)inB[i]=1}
+    const D=[sx,-sx,sy,-sy,sz,-sz];
+    for(let i=0;i<n;i++)if(inB[i]&&W[i]>=MIN&&T[i]<0){st[i]=1;q[tail++]=i}
+    for(let k=0;k<steps;k++){const end=tail;while(head<end){const i=q[head++];for(const d of D){const j=i+d;if(inB[j]&&!st[j]){st[j]=2;q[tail++]=j}}}}
+    head=tail=0;
+    for(let z=1;z<nz-1;z++)for(let y=y0;y<ny-1;y++)for(let x=1;x<nx-1;x++)
+      if(z===1||z===nz-2||x===1||x===nx-2||y===ny-2){const i=z*sz+y*sy+x;if(!st[i]){st[i]=3;q[tail++]=i}}
+    while(head<tail){const i=q[head++],fr=free(i);for(const d of D){const j=i+d;if(inB[j]&&!st[j]&&(!fr||seen(j))){st[j]=3;q[tail++]=j}}}
+    head=0;
+    for(let k=0;k<steps;k++){const end=tail;while(head<end){const i=q[head++],fr=free(i);for(const d of D){const j=i+d;if(inB[j]&&st[j]!==1&&st[j]!==3&&(!fr||seen(j))){st[j]=3;q[tail++]=j}}}}
+    for(let z=0,i=0;z<nz;z++)for(let y=0;y<ny;y++)for(let x=0;x<nx;x++,i++){
+      if(!x||!y||!z||x===nx-1||y===ny-1||z===nz-1){F[i]=1;continue}
+      const v=W[i]>=MIN?T[i]:st[i]===3?1:-1,cut=(o.trim-(oy+y*vox))/trunc;
+      F[i]=v>cut?v:Math.min(1,cut);
+    }
+    return F;
+  }
+
+  // Surface nets: one vertex per grid cell that the surface passes through.
+  function nets(F,nx,ny,nz,vox){
+    const sy=nx,sz=nx*ny,id=new Int32Array(F.length).fill(-1),P=[],I=[],{ox,oy,oz}=G;
+    const E=[[0,1],[2,3],[4,5],[6,7],[0,2],[1,3],[4,6],[5,7],[0,4],[1,5],[2,6],[3,7]],c=new Float32Array(8);
+    for(let z=0;z<nz-1;z++)for(let y=0;y<ny-1;y++){let i=z*sz+y*sy;for(let x=0;x<nx-1;x++,i++){
+      c[0]=F[i];c[1]=F[i+1];c[2]=F[i+sy];c[3]=F[i+sy+1];c[4]=F[i+sz];c[5]=F[i+sz+1];c[6]=F[i+sz+sy];c[7]=F[i+sz+sy+1];
+      let m=0,s=0;for(let k=0;k<8;k++){if(c[k]<0)m|=1<<k;s+=c[k]}
+      if(m===0||m===255||s!==s)continue;
+      let a=0,b=0,d=0,k=0;
+      for(const e of E){const p=e[0],q=e[1],u=c[p],v=c[q];if((u<0)===(v<0))continue;
+        const t=u/(u-v);a+=(p&1)+t*((q&1)-(p&1));b+=(p>>1&1)+t*((q>>1&1)-(p>>1&1));d+=(p>>2)+t*((q>>2)-(p>>2));k++}
+      id[i]=P.length/3;P.push(ox+(x+a/k)*vox,oy+(y+b/k)*vox,oz+(z+d/k)*vox);
+    }}
+    const quad=(a,b,c,d,f)=>{if(a<0||b<0||c<0||d<0)return;f?I.push(a,b,c,a,c,d):I.push(a,c,b,a,d,c)};
+    for(let z=1;z<nz-1;z++)for(let y=1;y<ny-1;y++){let i=z*sz+y*sy+1;for(let x=1;x<nx-1;x++,i++){
+      const v=F[i];if(v!==v)continue;const n=v<0;let w;
+      w=F[i+1];if(w===w&&n!==(w<0))quad(id[i-sy-sz],id[i-sz],id[i],id[i-sy],n);
+      w=F[i+sy];if(w===w&&n!==(w<0))quad(id[i-1-sz],id[i-1],id[i],id[i-sz],n);
+      w=F[i+sz];if(w===w&&n!==(w<0))quad(id[i-1-sy],id[i-sy],id[i],id[i-1],n);
+    }}
+    return{pos:new Float32Array(P),idx:new Uint32Array(I)};
+  }
+  function normals(P,I){
+    const N=new Float32Array(P.length);
+    for(let t=0;t<I.length;t+=3){
+      const a=I[t]*3,b=I[t+1]*3,c=I[t+2]*3,ux=P[b]-P[a],uy=P[b+1]-P[a+1],uz=P[b+2]-P[a+2],vx=P[c]-P[a],vy=P[c+1]-P[a+1],vz=P[c+2]-P[a+2];
+      const x=uy*vz-uz*vy,y=uz*vx-ux*vz,z=ux*vy-uy*vx;
+      for(const k of[a,b,c]){N[k]+=x;N[k+1]+=y;N[k+2]+=z}
+    }
+    for(let i=0;i<N.length;i+=3){const l=Math.hypot(N[i],N[i+1],N[i+2])||1;N[i]/=l;N[i+1]/=l;N[i+2]/=l}
+    return N;
+  }
+  function largest(P,I){
+    const n=P.length/3,p=new Int32Array(n);for(let i=0;i<n;i++)p[i]=i;
+    const f=a=>{while(p[a]!==a){p[a]=p[p[a]];a=p[a]}return a};
+    for(let t=0;t<I.length;t+=3){const a=f(I[t]);p[f(I[t+1])]=a;p[f(I[t+2])]=a}
+    const cnt=new Int32Array(n);let best=0;
+    for(let t=0;t<I.length;t+=3){const r=f(I[t]);if(++cnt[r]>cnt[best])best=r}
+    const map=new Int32Array(n).fill(-1),Q=[],J=[];
+    for(let t=0;t<I.length;t+=3)if(f(I[t])===best)for(let k=0;k<3;k++){const v=I[t+k];if(map[v]<0){map[v]=Q.length/3;Q.push(P[v*3],P[v*3+1],P[v*3+2])}J.push(map[v])}
+    return[new Float32Array(Q),new Uint32Array(J)];
+  }
+  function smooth(P,I,it){
+    const S=new Float32Array(P.length),C=new Float32Array(P.length/3);
+    for(let k=0;k<it*2;k++){
+      S.fill(0);C.fill(0);
+      for(let t=0;t<I.length;t+=3)for(let e=0;e<3;e++){const a=I[t+e],b=I[t+(e+1)%3];
+        for(let d=0;d<3;d++){S[a*3+d]+=P[b*3+d];S[b*3+d]+=P[a*3+d]}C[a]++;C[b]++}
+      const l=k&1?-.53:.5;
+      for(let i=0;i<C.length;i++)if(C[i])for(let d=0;d<3;d++)P[i*3+d]+=l*(S[i*3+d]/C[i]-P[i*3+d]);
+    }
+  }
+  // Colour each vertex from the photos that saw it most squarely.
+  function colour(P,N,I){
+    const n=P.length/3,out=new Uint8Array(n*4).fill(255);
+    if(!keys.length||!n){for(let i=0;i<n;i++)out[i*4]=out[i*4+1]=out[i*4+2]=190;return out}
+    const proj=(V,i)=>{const x=P[i*3],y=P[i*3+1],z=P[i*3+2],w=V[3]*x+V[7]*y+V[11]*z+V[15];
+      return[.5+.5*(V[0]*x+V[4]*y+V[8]*z+V[12])/w,.5+.5*(V[1]*x+V[5]*y+V[9]*z+V[13])/w,w]};
+    for(const k of keys){ // coarse depth buffer of the finished mesh, to skip hidden vertices
+      const zw=k.zw=72,zh=k.zh=Math.max(8,Math.round(72*k.h/k.w)),Z=k.Z=new Float32Array(zw*zh).fill(1e9);
+      for(let i=0;i<n;i++){const[u,v,w]=proj(k.vp,i);if(u<0||v<0||u>=1||v>=1||w<.05)continue;const j=(v*zh|0)*zw+(u*zw|0);if(w<Z[j])Z[j]=w}
+    }
+    const see=(k,i)=>{
+      const[u,v,w]=proj(k.vp,i);if(u<.01||v<.01||u>.99||v>.99||w<.05)return null;
+      const dx=k.cam[0]-P[i*3],dy=k.cam[1]-P[i*3+1],dz=k.cam[2]-P[i*3+2],l=Math.hypot(dx,dy,dz),c=(dx*N[i*3]+dy*N[i*3+1]+dz*N[i*3+2])/l;
+      if(c<.15||w>k.Z[(v*k.zh|0)*k.zw+(u*k.zw|0)]+.012+.03*w)return null;
+      return[u,v,c**6/(w*w)];
+    };
+    const pick=(k,u,v,f)=>{ // rows run bottom to top as WebGL reads them
+      const x=u*k.w-.5,y=(f?1-v:v)*k.h-.5,a=Math.max(0,Math.min(k.w-2,x|0)),b=Math.max(0,Math.min(k.h-2,y|0)),s=x-a,t=y-b,q=(b*k.w+a)*4,r=k.w*4,d=k.px;
+      const L=j=>(d[q+j]*(1-s)+d[q+4+j]*s)*(1-t)+(d[q+r+j]*(1-s)+d[q+r+4+j]*s)*t;return[L(0),L(1),L(2)];
+    };
+    if(flip===null){ // Which way up are the photos? The right way makes overlapping photos agree.
+      const err=[0,0],step=Math.max(1,n/2500|0);
+      for(let i=0;i<n;i+=step){const s=[];for(const k of keys){const r=see(k,i);if(r)s.push([k,r])}if(s.length<2)continue;
+        for(const f of[0,1]){let m=0,q=0;for(const[k,r]of s){const c=pick(k,r[0],r[1],f),g=c[0]+c[1]+c[2];m+=g;q+=g*g}err[f]+=q/s.length-(m/s.length)**2}}
+      flip=err[1]<err[0]*.97;
+    }
+    const A=new Float32Array(n*3),B=new Float32Array(n);
+    for(const k of keys)for(let i=0;i<n;i++){const r=see(k,i);if(!r)continue;const c=pick(k,r[0],r[1],flip),w=r[2];A[i*3]+=c[0]*w;A[i*3+1]+=c[1]*w;A[i*3+2]+=c[2]*w;B[i]+=w}
+    for(let i=0;i<n;i++)if(B[i]>0){A[i*3]/=B[i];A[i*3+1]/=B[i];A[i*3+2]/=B[i];B[i]=1}
+    for(let k=0;k<60;k++){let miss=0; // spread colour into vertices no photo saw
+      for(let t=0;t<I.length;t+=3)for(let e=0;e<3;e++){const a=I[t+e],b=I[t+(e+1)%3];
+        if(!B[a]&&B[b]){for(let d=0;d<3;d++)A[a*3+d]=A[b*3+d];B[a]=1;miss++}else if(!B[b]&&B[a]){for(let d=0;d<3;d++)A[b*3+d]=A[a*3+d];B[b]=1;miss++}}
+      if(!miss)break}
+    for(let i=0;i<n;i++)for(let d=0;d<3;d++)out[i*4+d]=B[i]?A[i*3+d]:190;
+    return out;
+  }
+}
+
+/* ---------- Page ---------- */
+const $=id=>document.getElementById(id);
+const worker=new Worker(URL.createObjectURL(new Blob(['('+workerMain+')()'],{type:'text/javascript'})));
+const opts={quality:128,dtype:'raw',look:1,mode:'solid'};
+let model=null,preview=null,sampleOnly=true,meshId=0;
+
+/* matrices, column-major */
+const mul=(a,b)=>{const o=new Float32Array(16);for(let c=0;c<4;c++)for(let r=0;r<4;r++)o[c*4+r]=a[r]*b[c*4]+a[4+r]*b[c*4+1]+a[8+r]*b[c*4+2]+a[12+r]*b[c*4+3];return o};
+const IDENT=new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
+const persp=(fy,as,n,f)=>{const t=1/Math.tan(fy/2);return new Float32Array([t/as,0,0,0,0,t,0,0,0,0,(f+n)/(n-f),-1,0,0,2*f*n/(n-f),0])};
+const norm=v=>{const l=Math.hypot(...v)||1;return v.map(x=>x/l)},cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]],dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+function lookAt(e,t){const z=norm(e.map((v,i)=>v-t[i])),x=norm(cross([0,1,0],z)),y=cross(z,x);return new Float32Array([x[0],y[0],z[0],0,x[1],y[1],z[1],0,x[2],y[2],z[2],0,-dot(x,e),-dot(y,e),-dot(z,e),1])}
+const boxMat=b=>{const c=Math.cos(b.yaw),s=Math.sin(b.yaw);return new Float32Array([c,0,-s,0,0,1,0,0,s,0,c,0,b.x,b.y,b.z,1])};
+const toBox=(b,p)=>{const c=Math.cos(b.yaw),s=Math.sin(b.yaw),x=p.x-b.x,z=p.z-b.z;return[c*x-s*z,p.y-b.y,s*x+c*z]};
+
+/* WebGL, shared by the viewer and the AR overlay */
+const cv=$('gl'),gl=cv.getContext('webgl2',{antialias:true,alpha:true,xrCompatible:true});
+function prog(v,f){const p=gl.createProgram();for(const[t,s]of[[gl.VERTEX_SHADER,v],[gl.FRAGMENT_SHADER,f]]){const h=gl.createShader(t);gl.shaderSource(h,'#version 300 es\nprecision highp float;\n'+s);gl.compileShader(h);if(!gl.getShaderParameter(h,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(h));gl.attachShader(p,h)}gl.linkProgram(p);const u={};for(let i=0,n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);i<n;i++){const a=gl.getActiveUniform(p,i).name;u[a]=gl.getUniformLocation(p,a)}return{p,u}}
+let pMesh,pLine,pBlit,lineVao,lineBuf,blitTex,blitFbo,blitVao;
+if(gl){
+  pMesh=prog(`layout(location=0)in vec3 p;layout(location=1)in vec3 n;layout(location=2)in vec4 c;uniform mat4 m;out vec3 N;out vec3 C;void main(){N=n;C=c.rgb;gl_Position=m*vec4(p,1.);}`,
+   `in vec3 N;in vec3 C;uniform vec3 eye;uniform vec4 tint;uniform float useC;out vec4 o;void main(){vec3 n=normalize(N);if(!gl_FrontFacing)n=-n;float a=max(dot(n,normalize(eye+vec3(0,.6,0))),0.),b=.5+.5*n.y;vec3 k=mix(tint.rgb*(.25+.75*a)*(.75+.25*b),C*(.62+.3*a+.14*b),useC);o=vec4(k*tint.a,tint.a);}`);
+  pLine=prog(`layout(location=0)in vec3 p;uniform mat4 m;uniform float s;void main(){gl_Position=m*vec4(p,1.);gl_PointSize=s;}`,`uniform vec4 col;out vec4 o;void main(){o=vec4(col.rgb*col.a,col.a);}`);
+  pBlit=prog(`out vec2 t;void main(){t=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(t*2.-1.,0,1);}`,`in vec2 t;uniform sampler2D s;out vec4 o;void main(){o=vec4(texture(s,t).rgb,1);}`);
+  lineVao=gl.createVertexArray();lineBuf=gl.createBuffer();gl.bindVertexArray(lineVao);gl.bindBuffer(gl.ARRAY_BUFFER,lineBuf);gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,0,0);
+  blitVao=gl.createVertexArray();blitTex=gl.createTexture();blitFbo=gl.createFramebuffer();gl.bindVertexArray(null);
+}
+function upload(m,old){
+  if(old){for(const b of old.b)gl.deleteBuffer(b);gl.deleteVertexArray(old.vao)}
+  const vao=gl.createVertexArray(),b=[];gl.bindVertexArray(vao);
+  const at=(d,l,n,t,nm)=>{const q=gl.createBuffer();b.push(q);gl.bindBuffer(gl.ARRAY_BUFFER,q);gl.bufferData(gl.ARRAY_BUFFER,d,gl.STATIC_DRAW);gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,n,t,nm,0,0)};
+  at(m.pos,0,3,gl.FLOAT,false);at(m.nor,1,3,gl.FLOAT,false);if(m.col)at(m.col,2,4,gl.UNSIGNED_BYTE,true);
+  const e=gl.createBuffer();b.push(e);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,e);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,m.idx,gl.STATIC_DRAW);gl.bindVertexArray(null);
+  return{vao,b,n:m.idx.length};
+}
+function drawMesh(g,mvp,eye,tint,useC){
+  gl.useProgram(pMesh.p);gl.uniformMatrix4fv(pMesh.u.m,false,mvp);gl.uniform3fv(pMesh.u.eye,eye);gl.uniform4fv(pMesh.u.tint,tint);gl.uniform1f(pMesh.u.useC,useC);
+  gl.bindVertexArray(g.vao);gl.drawElements(gl.TRIANGLES,g.n,gl.UNSIGNED_INT,0);gl.bindVertexArray(null);
+}
+function drawLines(pts,mvp,col,mode=gl.LINES,size=1){
+  gl.useProgram(pLine.p);gl.uniformMatrix4fv(pLine.u.m,false,mvp);gl.uniform4fv(pLine.u.col,col);gl.uniform1f(pLine.u.s,size);
+  gl.bindVertexArray(lineVao);gl.bindBuffer(gl.ARRAY_BUFFER,lineBuf);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(pts),gl.DYNAMIC_DRAW);gl.drawArrays(mode,0,pts.length/3);gl.bindVertexArray(null);
+}
+
+/* viewer */
+const cam={yaw:.6,pitch:.42,dist:.7,t:[0,.1,0],spin:!matchMedia('(prefers-reduced-motion:reduce)').matches};
+let dirty=true,session=null,gridPts=[];
+function frameModel(){const s=model.size,r=Math.hypot(...s)/2;cam.t=model.mid.slice();cam.dist=r*3.3;
+  gridPts=[];const st=r/4;for(let a=-8;a<=8;a++)for(let b=-8;b<=8;b++)if(a*a+b*b<=68)gridPts.push(model.mid[0]+a*st,model.min[1]-.001,model.mid[2]+b*st)}
+function view(){
+  requestAnimationFrame(view);if(session||!gl)return;
+  const r=devicePixelRatio>2?2:devicePixelRatio,w=cv.clientWidth*r|0,h=cv.clientHeight*r|0;
+  if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;dirty=true}
+  if(cam.spin&&(model||preview)){cam.yaw+=.004;dirty=true}
+  if(!dirty||!w)return;dirty=false;
+  const e=[cam.t[0]+cam.dist*Math.cos(cam.pitch)*Math.sin(cam.yaw),cam.t[1]+cam.dist*Math.sin(cam.pitch),cam.t[2]+cam.dist*Math.cos(cam.pitch)*Math.cos(cam.yaw)];
+  const m=mul(persp(h>w?.95:.72,w/h,cam.dist/50,cam.dist*20),lookAt(e,cam.t));
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,w,h);gl.clearColor(.141,.133,.102,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.enable(gl.DEPTH_TEST);gl.disable(gl.BLEND);
+  if(gridPts.length)drawLines(gridPts,m,[.5,.46,.32,1],gl.POINTS,3*r);
+  const d=e.map((v,i)=>v-cam.t[i]),l=Math.hypot(...d),eye=d.map(v=>v/l);
+  if(model&&model.g)drawMesh(model.g,m,eye,[.93,.91,.86,1],opts.look);
+  else if(preview)drawMesh(preview,m,eye,[1,.82,.17,1],0);
+}
+{const pt=new Map();let last=null;const st=$('stage');
+  const state=()=>{const a=[...pt.values()];return a.length>1?{x:(a[0].x+a[1].x)/2,y:(a[0].y+a[1].y)/2,d:Math.hypot(a[0].x-a[1].x,a[0].y-a[1].y)}:a[0]&&{x:a[0].x,y:a[0].y,d:0}};
+  st.addEventListener('pointerdown',e=>{st.setPointerCapture(e.pointerId);pt.set(e.pointerId,{x:e.clientX,y:e.clientY});last=state();cam.spin=false});
+  st.addEventListener('pointermove',e=>{if(!pt.has(e.pointerId))return;pt.set(e.pointerId,{x:e.clientX,y:e.clientY});const s=state(),dx=s.x-last.x,dy=s.y-last.y;
+    if(pt.size>1){if(last.d&&s.d)cam.dist*=last.d/s.d;const k=cam.dist/st.clientHeight;cam.t[0]-=dx*k*Math.cos(cam.yaw);cam.t[2]+=dx*k*Math.sin(cam.yaw);cam.t[1]+=dy*k}
+    else{cam.yaw-=dx*.008;cam.pitch=Math.max(-1.4,Math.min(1.5,cam.pitch+dy*.008))}last=s;dirty=true});
+  for(const t of['pointerup','pointercancel'])st.addEventListener(t,e=>{pt.delete(e.pointerId);last=state()});
+  st.addEventListener('wheel',e=>{e.preventDefault();cam.dist*=Math.exp(e.deltaY*.001);dirty=true},{passive:false});
+}
+
+/* grid set-up and mesh building */
+function newGrid(W,H,N){
+  const vox=Math.max(W,H)/N,pad=4,nx=Math.ceil(W/vox)+3,ny=Math.ceil(H/vox)+pad+2;
+  worker.postMessage({t:'init',nx,ny,nz:nx,vox,ox:-(nx-1)/2*vox,oy:-pad*vox,oz:-(nx-1)/2*vox,trunc:Math.max(4*vox,.015)});
+}
+function build(extra){
+  $('dims').textContent='Building…';for(const b of['glb','stl','ply'])$(b).disabled=true;
+  worker.postMessage({t:'mesh',id:++meshId,mode:opts.mode,trim:$('trim').value/1000,smooth:+$('smooth').value,fill:+$('fill').value,...extra});
+}
+const waiters={};
+const once=t=>new Promise(r=>(waiters[t]=waiters[t]||[]).push(r));
+worker.onmessage=e=>{
+  const m=e.data;(waiters[m.t]||[]).splice(0).forEach(r=>r(m));
+  if(m.t==='fused'){scan.busy=false;scan.hits=m.hits}
+  else if(m.t==='preview'){scan.prevBusy=false;if(gl){preview=upload(m,preview);dirty=true}}
+  else if(m.t==='mesh'){if(m.id===meshId)showMesh(m)}
+  else if(m.t==='error'){scan.busy=scan.prevBusy=false;$('dims').textContent='Something went wrong';$('info').textContent=m.msg}
+};
+function showMesh(m){
+  const first=!model,old=model&&model.g;
+  if(!m.idx.length){model=null;if(old)upload({pos:m.pos,nor:m.nor,idx:m.idx},old);dirty=true;
+    $('dims').textContent='No surface found';$('info').textContent='The scan had too little depth in the box. Try brighter light, a more patterned surface, or slower movement from about half a metre away.';return}
+  const lo=[9,9,9],hi=[-9,-9,-9];for(let i=0;i<m.pos.length;i++){const d=i%3,v=m.pos[i];if(v<lo[d])lo[d]=v;if(v>hi[d])hi[d]=v}
+  model={...m,min:lo,max:hi,size:hi.map((v,i)=>v-lo[i]),mid:hi.map((v,i)=>(v+lo[i])/2),g:gl&&upload(m,old)};
+  if(first)frameModel();dirty=true;
+  for(const b of['glb','stl','ply'])$(b).disabled=false;dims();
+}
+const scaleOut=()=>{const v=parseFloat($('real').value);return v>0&&model?v/1000/model.size[1]:1};
+function dims(){if(!model)return;const k=scaleOut()*1000;$('dims').textContent=model.size.map(v=>Math.round(v*k)).join(' × ')+' mm';
+  $('info').textContent=(model.idx.length/3).toLocaleString()+' triangles. Sizes are estimates until you enter a measured height.'}
+
+/* ---------- AR scan ---------- */
+const scan={busy:false,prevBusy:false,hits:0};
+const SECT=16;
+let ref,viewerSpace,hitSource,binding,stage,box,lastView,camW,camH;
+const hint=t=>{if($('hint').textContent!==t)$('hint').textContent=t};
+async function openSession(){
+  const base={requiredFeatures:['depth-sensing','local'],optionalFeatures:['hit-test','dom-overlay','camera-access'],domOverlay:{root:$('hud')}};
+  const tries=[{usagePreference:['cpu-optimized'],dataFormatPreference:['unsigned-short','luminance-alpha','float32'],depthTypeRequest:[opts.dtype],matchDepthView:true},
+    {usagePreference:['cpu-optimized'],dataFormatPreference:['luminance-alpha','float32']}];
+  let err;for(const d of tries){try{return await navigator.xr.requestSession('immersive-ar',{...base,depthSensing:d})}catch(e){err=e}}throw err;
+}
+async function startScan(){
+  $('start').disabled=true;$('hud').classList.add('on');
+  try{
+    const s=await openSession();await gl.makeXRCompatible();
+    s.updateRenderState({baseLayer:new XRWebGLLayer(s,gl,{antialias:false})});
+    ref=await s.requestReferenceSpace('local');viewerSpace=await s.requestReferenceSpace('viewer');
+    hitSource=null;try{hitSource=await s.requestHitTestSource({space:viewerSpace})}catch(e){}
+    binding=null;try{binding=new XRWebGLBinding(s,gl)}catch(e){}
+    session=s;box={x:0,y:0,z:0,yaw:0,ok:false};preview=null;
+    Object.assign(scan,{busy:false,prevBusy:false,hits:0,frames:0,sincePrev:0,cov:new Uint16Array(SECT*2),keys:[],last:null,t:0,pos:null,speed:0,turn:0,done:false,depthSeen:0,t0:performance.now()});
+    setStage('aim');s.addEventListener('end',ended);s.requestAnimationFrame(onXR);
+  }catch(e){
+    $('hud').classList.remove('on');$('start').disabled=false;if(session)session.end().catch(()=>{});
+    say('The scanner could not start',e.name==='NotSupportedError'?'Chrome says this phone is not giving it live depth. Update Chrome and Google Play Services for AR from the Play Store, then reload.':e.name==='NotAllowedError'||e.name==='SecurityError'?'Camera or AR permission was refused. Allow it from the icon beside the web address, then try again.':(e.message||String(e)));
+  }
+}
+function setStage(s){stage=s;$('go').textContent={aim:'Place box',adjust:'Start capture',scan:'Finish'}[s];$('sizes').hidden=s==='scan';$('ring').style.display=s==='scan'?'':'none'}
+const boxW=()=>$('bw').value/100,boxH=()=>$('bh').value/100;
+$('go').onclick=()=>{
+  if(stage==='aim'){if(box.ok)setStage('adjust')}
+  else if(stage==='adjust'){newGrid(boxW(),boxH(),opts.quality);scan.w=boxW();scan.h=boxH();setStage('scan');drawRing(0,0)}
+  else{scan.done=true;session.end()}
+};
+$('cancel').onclick=()=>{scan.frames=0;scan.done=false;if(session)session.end()};
+function ended(){
+  session=null;$('hud').classList.remove('on');$('start').disabled=false;dirty=true;
+  if(scan.done||scan.frames>=25){sampleOnly=false;model=null;gridPts=[];showResult();build()}
+  else if(stage==='scan')say('Scan cancelled','Nothing was kept. Start again whenever you like.');
+  if(!model&&sampleOnly)demo();
+}
+function boxLines(){const w=boxW()/2,h=boxH(),p=[],c=[[-w,-w],[w,-w],[w,w],[-w,w]];for(let i=0;i<4;i++){const a=c[i],b=c[(i+1)%4];p.push(a[0],0,a[1],b[0],0,b[1],a[0],h,a[1],b[0],h,b[1],a[0],0,a[1],a[0],h,a[1])}return p}
+const reticle=(()=>{const p=[];for(let i=0;i<=32;i++){const a=i/32*Math.PI*2;p.push(.035*Math.cos(a),.001,.035*Math.sin(a))}return p})();
+
+function onXR(t,frame){
+  if(!session)return;session.requestAnimationFrame(onXR);
+  const layer=session.renderState.baseLayer;gl.bindFramebuffer(gl.FRAMEBUFFER,layer.framebuffer);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  const pose=frame.getViewerPose(ref);
+  if(!pose||!pose.views.length||pose.emulatedPosition){scan.pos=null;hint(performance.now()-scan.t0<4000?'Move the phone slowly from side to side':'Lost my place. Point back at where you just were.');return}
+  const v=pose.views[0],vp=layer.getViewport(v),P=v.projectionMatrix,VP=mul(P,v.transform.inverse.matrix),cp=v.transform.position;
+  lastView={P:P.slice(),m:v.transform.matrix.slice(),cp:{x:cp.x,y:cp.y,z:cp.z}};
+  gl.viewport(vp.x,vp.y,vp.width,vp.height);gl.enable(gl.DEPTH_TEST);gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+  let depth=null;try{depth=frame.getDepthInformation(v)}catch(e){}
+  if(depth)scan.depthSeen++;
+
+  if(stage==='aim'){
+    let p=null;
+    if(hitSource)for(const h of frame.getHitTestResults(hitSource)){const q=h.getPose(ref);if(q&&q.transform.matrix[5]>.8){p=q.transform.position;break}}
+    if(!p&&depth){let d=0;try{d=depth.getDepthInMeters(.5,.5)}catch(e){}if(d>.1&&d<4)p=rayPoint(0,0,d)}
+    if(p){const yaw=Math.atan2(cp.x-p.x,cp.z-p.z);Object.assign(box,{x:p.x,y:p.y,z:p.z,yaw,ok:true})}
+    $('go').disabled=!box.ok;
+    hint(box.ok?'Aim at the surface the object stands on, then place the box':'Point at the floor or table and move slowly from side to side');
+  }else if(stage==='adjust')hint('Drag the box over the object. Set its size so everything fits inside.');
+
+  const M=mul(VP,boxMat(box));
+  if(stage==='scan')capture(t,frame,v,depth,M,pose);
+  // capture() may have used another framebuffer
+  gl.bindFramebuffer(gl.FRAMEBUFFER,layer.framebuffer);gl.viewport(vp.x,vp.y,vp.width,vp.height);
+  if(box.ok){
+    if(preview&&stage==='scan')drawMesh(preview,M,norm(toBox(box,cp)),[1,.82,.17,.8],0);
+    drawLines(boxLines(),M,[1,1,1,1]);if(stage==='aim')drawLines(reticle,M,[1,.82,.17,1],gl.LINE_STRIP);
+  }
+}
+function rayPoint(x,y,d){const{P,m,cp}=lastView,a=(x+P[8])/P[0]*d,b=(y+P[9])/P[5]*d,c=-d;return{x:cp.x+m[0]*a+m[4]*b+m[8]*c,y:cp.y+m[1]*a+m[5]*b+m[9]*c,z:cp.z+m[2]*a+m[6]*b+m[10]*c}}
+
+function capture(t,frame,v,depth,M,pose){
+  const cp=v.transform.position,o=v.transform.matrix,fwd=[-o[8],-o[9],-o[10]],dt=(t-scan.t)/1000;
+  if(scan.pos&&dt>0){
+    const s=Math.hypot(cp.x-scan.pos[0],cp.y-scan.pos[1],cp.z-scan.pos[2])/dt,a=Math.acos(Math.min(1,dot(fwd,scan.fwd)))/dt;
+    scan.speed+=(s-scan.speed)*.2;scan.turn+=(a-scan.turn)*.2;
+  }
+  scan.pos=[cp.x,cp.y,cp.z];scan.fwd=fwd;scan.t=t;
+  const c=toBox(box,cp),up=c[1]-scan.h/2,flat=Math.hypot(c[0],c[2]),dist=Math.hypot(up,flat),el=Math.atan2(up,flat)*57.3,az=Math.atan2(c[0],c[2]);
+  const gap=dist-scan.w/2,fast=scan.speed>.7||scan.turn>1.3;
+  const L=scan.last,moved=!L||Math.hypot(cp.x-L[0],cp.y-L[1],cp.z-L[2])>.004||dot(fwd,L[3])<.99992;
+  if(depth&&!fast&&moved&&!scan.busy){
+    const f32=session.depthDataFormat==='float32',buf=depth.data.slice(0);
+    scan.busy=true;scan.last=[cp.x,cp.y,cp.z,fwd];scan.frames++;scan.sincePrev++;
+    worker.postMessage({t:'frame',vp:M,uv:depth.normDepthBufferFromNormView.matrix.slice(),w:depth.width,h:depth.height,f32,scale:depth.rawValueToMeters,buf},[buf]);
+    const s=((Math.floor((az/(2*Math.PI)+1)*SECT))%SECT)+(el>38?SECT:0);scan.cov[s]++;
+    if(scan.sincePrev>=6&&!scan.prevBusy){scan.prevBusy=true;scan.sincePrev=0;worker.postMessage({t:'preview'})}
+  }
+  // Photos for colour: one per new direction, only while the phone is steady.
+  const dir=norm([c[0],up,c[2]]);
+  if(binding&&v.camera&&scan.speed<.35&&scan.turn<.6&&scan.keys.length<64&&!scan.keys.some(k=>dot(k,dir)>.978)){
+    const px=grab(v.camera);if(px){scan.keys.push(dir);worker.postMessage({t:'key',vp:M,cam:c,px,w:camW,h:camH},[px.buffer])}
+  }
+  const low=n(0),high=n(1);function n(b){let k=0;for(let i=0;i<SECT;i++)if(scan.cov[b*SECT+i]>3)k++;return k/SECT}
+  drawRing(az,el);
+  hint(fast?'Slow down':scan.depthSeen<1&&performance.now()-scan.t0>8000?'No depth yet. Keep moving gently sideways.':gap<.18?'Move back a little':gap>1.6+scan.w?'Move closer':
+    scan.frames>30&&scan.hits<150?'Not picking up much. More light or a patterned surface helps.':
+    low<.8?'Circle the object slowly, keeping it in view':high<.8?'Now hold the phone higher and circle again, looking down':'Covered all round. Tap Finish.');
+}
+function grab(c){
+  try{
+    const tex=binding.getCameraImage(c);if(!tex)return null;
+    const k=Math.min(1,800/Math.max(c.width,c.height));camW=Math.round(c.width*k);camH=Math.round(c.height*k);
+    gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,blitTex);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,camW,camH,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,blitFbo);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,blitTex,0);
+    gl.viewport(0,0,camW,camH);gl.disable(gl.DEPTH_TEST);gl.disable(gl.BLEND);gl.useProgram(pBlit.p);gl.bindVertexArray(blitVao);
+    gl.bindTexture(gl.TEXTURE_2D,tex);gl.uniform1i(pBlit.u.s,0);gl.drawArrays(gl.TRIANGLES,0,3);gl.bindVertexArray(null);gl.bindTexture(gl.TEXTURE_2D,null);
+    const px=new Uint8Array(camW*camH*4);gl.readPixels(0,0,camW,camH,gl.RGBA,gl.UNSIGNED_BYTE,px);
+    gl.enable(gl.DEPTH_TEST);gl.enable(gl.BLEND);return px;
+  }catch(e){binding=null;return null}
+}
+{const NS='http://www.w3.org/2000/svg',arcs=[];
+  for(let b=0;b<2;b++)for(let i=0;i<SECT;i++){const r=b?25:40,a=(i+.08)/SECT*2*Math.PI,z=(i+.92)/SECT*2*Math.PI,p=document.createElementNS(NS,'path');
+    p.setAttribute('d',`M${r*Math.sin(a)} ${r*Math.cos(a)}A${r} ${r} 0 0 0 ${r*Math.sin(z)} ${r*Math.cos(z)}`);p.setAttribute('fill','none');p.setAttribute('stroke-width',b?9:11);$('ring').append(p);arcs.push(p)}
+  const me=document.createElementNS(NS,'circle');me.setAttribute('r',6);me.setAttribute('fill','#fff');me.setAttribute('stroke','#17150d');me.setAttribute('stroke-width',2);$('ring').append(me);
+  window.drawRing=(az,el)=>{arcs.forEach((p,i)=>p.setAttribute('stroke',scan.cov[i]>3?'#ffd02b':'#ffffff66'));const r=el>38?25:40;me.setAttribute('cx',r*Math.sin(az));me.setAttribute('cy',r*Math.cos(az))};
+}
+{let d=null;const hud=$('hud'),floor=e=>{const x=e.clientX/hud.clientWidth*2-1,y=1-e.clientY/hud.clientHeight*2,q=rayPoint(x,y,1),c=lastView.cp,k=(box.y-c.y)/(q.y-c.y);return k>0&&k<8?[c.x+(q.x-c.x)*k,c.z+(q.z-c.z)*k]:null};
+  hud.addEventListener('pointerdown',e=>{if(stage==='adjust'&&lastView&&!e.target.closest('#dock')){d=floor(e)}});
+  hud.addEventListener('pointermove',e=>{if(!d)return;const p=floor(e);if(p){box.x+=p[0]-d[0];box.z+=p[1]-d[1];d=p}});
+  for(const t of['pointerup','pointercancel'])hud.addEventListener(t,()=>d=null)}
+
+/* ---------- Sample scan: a made-up duck, run through exactly the same steps ---------- */
+function duck(x,y,z){
+  const e=(cx,cy,cz,a,b,c)=>{const p=(x-cx)/a,q=(y-cy)/b,r=(z-cz)/c,k=Math.hypot(p,q,r);return(k-1)*Math.min(a,b,c)};
+  const sm=(a,b,k)=>{const h=Math.max(0,Math.min(1,.5+.5*(b-a)/k));return b+(a-b)*h-k*h*(1-h)};
+  let d=sm(e(0,.058,0,.062,.058,.085),e(0,.142,.042,.043,.043,.043),.02);d=sm(d,e(0,.085,-.08,.028,.02,.034),.02);
+  const beak=e(0,.134,.088,.021,.0095,.022),eye=Math.min(e(.026,.156,.071,.0075,.0075,.0075),e(-.026,.156,.071,.0075,.0075,.0075));
+  return beak<d&&beak<eye?[beak,1]:eye<d?[eye,2]:[d,0];
+}
+function trace(eye,at,fy,w,h){
+  const VPm=mul(persp(fy,w/h,.05,5),lookAt(eye,at)),z=norm(eye.map((v,i)=>v-at[i])),x=norm(cross([0,1,0],z)),y=cross(z,x),t=Math.tan(fy/2);
+  const Z=new Float32Array(w*h),px=new Uint8Array(w*h*4);
+  for(let r=0;r<h;r++)for(let c=0;c<w;c++){
+    const a=((c+.5)/w*2-1)*t*w/h,b=(1-(r+.5)/h*2)*t,d=[0,1,2].map(i=>x[i]*a+y[i]*b-z[i]),l=Math.hypot(...d);
+    let s=.05,id=3,q=[9,0];for(let k=0;k<60&&s<3;k++){const X=eye[0]+d[0]*s,Y=eye[1]+d[1]*s,W=eye[2]+d[2]*s;q=duck(X,Y,W);id=q[1];if(Y<q[0]){q=[Y,3];id=3}if(q[0]<.0004)break;s+=q[0]/l*.95}
+    const j=r*w+c;Z[j]=s<3?s:0;
+    const X=eye[0]+d[0]*s,Y=eye[1]+d[1]*s,W=eye[2]+d[2]*s,C=id===3?((Math.floor(X*20)+Math.floor(W*20))&1?[150,140,125]:[176,166,150]):id===1?[238,110,30]:id===2?[25,22,20]:Y>.02?[250,200,40]:[215,165,30];
+    const o=((h-1-r)*w+c)*4;px[o]=C[0];px[o+1]=C[1];px[o+2]=C[2];px[o+3]=255; // bottom row first, like WebGL
+  }
+  return{VPm,Z,px};
+}
+let demoRun=0;
+async function demo(){
+  const run=++demoRun;sampleOnly=true;model=null;preview=null;$('tag').textContent='Sample scan running';
+  cam.t=[0,.085,0];cam.dist=.55;newGrid(.26,.22,96);
+  const N=34;
+  for(let i=0;i<N;i++){
+    if(run!==demoRun||session)return;
+    const a=i/N*Math.PI*4,hi=i>=N/2,el=hi?.95:.3,R=.42,e=[R*Math.cos(el)*Math.sin(a),.08+R*Math.sin(el),R*Math.cos(el)*Math.cos(a)];
+    const s=trace(e,[0,.08,0],.75,72,96),u=new Uint16Array(s.Z.length);for(let k=0;k<u.length;k++)u[k]=s.Z[k]?s.Z[k]*1000*(1+(Math.random()-.5)*.012):0;
+    const f=once('fused');worker.postMessage({t:'frame',vp:s.VPm,uv:IDENT,w:72,h:96,f32:false,scale:.001,buf:u.buffer},[u.buffer]);
+    if(i%2===0){const k=trace(e,[0,.08,0],.75,150,200);worker.postMessage({t:'key',vp:k.VPm,cam:e,px:k.px,w:150,h:200})}
+    await f;if(i%4===3)worker.postMessage({t:'preview'});
+    await new Promise(r=>setTimeout(r));
+  }
+  if(run!==demoRun||session)return;
+  worker.postMessage({t:'mesh',id:++meshId,mode:'solid',trim:.004,smooth:5,fill:10});await once('mesh');$('tag').textContent='Sample scan. Drag to turn it.';
+}
+
+/* ---------- Panel ---------- */
+function say(a,b){$('status').firstElementChild.textContent=a;$('status').lastElementChild.textContent=b}
+function showResult(){demoRun++;$('home').hidden=true;$('result').hidden=false;$('tag').textContent='Drag to turn. Pinch to zoom.';cam.spin=false;scrollTo(0,0)}
+$('again').onclick=()=>{$('home').hidden=false;$('result').hidden=true;$('real').value='';$('tag').textContent=sampleOnly?'Sample scan':'Your last scan';scrollTo(0,0)};
+$('start').onclick=startScan;
+for(const id of['quality','dtype','look','mode'])$(id).onclick=e=>{const b=e.target.closest('button');if(!b)return;for(const x of $(id).children)x.setAttribute('aria-pressed',x===b);opts[id]=isNaN(b.dataset.v)?b.dataset.v:+b.dataset.v;dirty=true;if(id==='mode')build()};
+let deb;const labels=()=>{$('trimV').textContent=$('trim').value+' mm';$('smoothV').textContent=$('smooth').value;$('fillV').textContent=$('fill').value+' mm';$('bwV').textContent=$('bw').value+' cm';$('bhV').textContent=$('bh').value+' cm'};
+for(const id of['trim','smooth','fill'])$(id).oninput=()=>{labels();clearTimeout(deb);deb=setTimeout(build,250)};
+for(const id of['bw','bh'])$(id).oninput=labels;
+$('flip').onclick=()=>build({flip:true});$('real').oninput=dims;labels();
+
+function save(data,ext,type){const b=new Blob(data,{type}),a=document.createElement('a'),d=new Date(),p=n=>String(n).padStart(2,'0');a.href=URL.createObjectURL(b);
+  a.download=`scan-${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}.${ext}`;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),60000)}
+function placed(k){const P=new Float32Array(model.pos.length);for(let i=0;i<P.length;i+=3){P[i]=(model.pos[i]-model.mid[0])*k;P[i+1]=(model.pos[i+1]-model.min[1])*k;P[i+2]=(model.pos[i+2]-model.mid[2])*k}return P}
+function makeSTL(){const P=placed(1000*scaleOut()),I=model.idx,n=I.length/3,b=new ArrayBuffer(84+n*50),v=new DataView(b);v.setUint32(80,n,true);
+  for(let t=0,o=84;t<n;t++,o+=50){const q=[0,1,2].map(k=>{const i=I[t*3+k]*3;return[P[i],-P[i+2],P[i+1]]}),N=norm(cross(q[1].map((x,i)=>x-q[0][i]),q[2].map((x,i)=>x-q[0][i])));[N,...q].forEach((a,k)=>a.forEach((x,d)=>v.setFloat32(o+k*12+d*4,x,true)))}return b}
+function makePLY(){const P=placed(1000*scaleOut()),I=model.idx,C=model.col,n=P.length/3,f=I.length/3,h=new TextEncoder().encode(`ply\nformat binary_little_endian 1.0\nelement vertex ${n}\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nelement face ${f}\nproperty list uchar int vertex_indices\nend_header\n`),b=new ArrayBuffer(n*15+f*13),v=new DataView(b);let o=0;
+  for(let i=0;i<n;i++){v.setFloat32(o,P[i*3],true);v.setFloat32(o+4,-P[i*3+2],true);v.setFloat32(o+8,P[i*3+1],true);for(let d=0;d<3;d++)v.setUint8(o+12+d,C[i*4+d]);o+=15}
+  for(let t=0;t<f;t++){v.setUint8(o,3);for(let d=0;d<3;d++)v.setInt32(o+1+d*4,I[t*3+d],true);o+=13}return[h,b]}
+function makeGLB(){
+  const P=placed(scaleOut()),n=P.length/3,col=new Uint16Array(n*4),lin=Array.from({length:256},(_,i)=>{const s=i/255;return Math.round(65535*(s<=.04045?s/12.92:((s+.055)/1.055)**2.4))});
+  for(let i=0;i<n;i++){for(let d=0;d<3;d++)col[i*4+d]=lin[model.col[i*4+d]];col[i*4+3]=65535}
+  const lo=[1e9,1e9,1e9],hi=[-1e9,-1e9,-1e9];for(let i=0;i<P.length;i++){lo[i%3]=Math.min(lo[i%3],P[i]);hi[i%3]=Math.max(hi[i%3],P[i])}
+  const parts=[P,model.nor,col,model.idx];let off=0;const views=parts.map((a,i)=>{const v={buffer:0,byteOffset:off,byteLength:a.byteLength,target:i===3?34963:34962};off+=a.byteLength;return v});
+  let js=JSON.stringify({asset:{version:'2.0',generator:'3D scanner'},scene:0,scenes:[{nodes:[0]}],nodes:[{mesh:0,name:'Scan'}],materials:[{pbrMetallicRoughness:{metallicFactor:0,roughnessFactor:.9},doubleSided:true}],
+    meshes:[{primitives:[{attributes:{POSITION:0,NORMAL:1,COLOR_0:2},indices:3,material:0}]}],buffers:[{byteLength:off}],bufferViews:views,
+    accessors:[{bufferView:0,componentType:5126,count:n,type:'VEC3',min:lo,max:hi},{bufferView:1,componentType:5126,count:n,type:'VEC3'},{bufferView:2,componentType:5123,normalized:true,count:n,type:'VEC4'},{bufferView:3,componentType:5125,count:model.idx.length,type:'SCALAR'}]});
+  while(js.length%4)js+=' ';const h=new Uint32Array([0x46546c67,2,28+js.length+off,js.length,0x4e4f534a]),h2=new Uint32Array([off,0x004e4942]);
+  return[h,new TextEncoder().encode(js),h2,...parts];
+}
+$('glb').onclick=()=>save(makeGLB(),'glb','model/gltf-binary');$('stl').onclick=()=>save([makeSTL()],'stl','model/stl');$('ply').onclick=()=>save(makePLY(),'ply','application/octet-stream');
+
+async function check(){
+  if(!gl)return say('This browser has no WebGL 2','Open the page in Chrome on your phone.');
+  const pol=document.featurePolicy;
+  if(self!==top&&pol&&pol.allowsFeature&&!pol.allowsFeature('xr-spatial-tracking'))return say('This is only a preview','A preview window cannot use the AR camera. Put this file at an https web address and open that address in Chrome.');
+  if(!isSecureContext)return say('Needs an https address','Chrome only gives depth and camera to pages opened from https. Put this file on a free host and open it from there.');
+  if(!navigator.xr)return say('This browser cannot scan','Open this page in Chrome on your Android phone. The sample above still works here.');
+  let ok=false;try{ok=await navigator.xr.isSessionSupported('immersive-ar')}catch(e){return say('AR is blocked here','Open the page directly in Chrome, not inside another app.')}
+  if(!ok)return say('AR is not available here','On your S24 Ultra, install or update Google Play Services for AR from the Play Store, then reload this page in Chrome.');
+  $('start').disabled=false;say('Ready to scan','Chrome will ask for the camera and for AR. Allow both.');
+}
+check();requestAnimationFrame(view);demo();
+</script>
+</body>
+</html>
